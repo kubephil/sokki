@@ -32,7 +32,8 @@ fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     dir
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+// iOS starts through `ios::start_app`.
+#[cfg_attr(all(mobile, not(target_os = "ios")), tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(mobile)]

@@ -54,10 +54,11 @@ public enum Speech {
 
     private static let engine = Engine()
 
+    private final class Box<T>: @unchecked Sendable { var value: T? }
+
     /// Waits for async work on a thread that isn't Swift's.
     private static func wait<T: Sendable>(_ work: @escaping @Sendable () async -> T) -> T {
-        final class Box: @unchecked Sendable { var value: T? }
-        let box = Box()
+        let box = Box<T>()
         let done = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             box.value = await work()

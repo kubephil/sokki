@@ -73,6 +73,21 @@ pub fn opened(urls: &[tauri::Url]) {
     }
 }
 
+/// `main.swift` ends here: Tauri's `mobile_entry_point`, except that it leaves
+/// stderr alone when Xcode or a UI test started the app. Those make iOS copy
+/// the log to stderr, and Tauri copies stderr to the log: the two feed each
+/// other until the pipe is full and the main thread hangs in a write.
+#[unsafe(no_mangle)]
+pub extern "C" fn start_app() {
+    if std::env::var_os("OS_ACTIVITY_DT_MODE").is_none() {
+        tauri::log_stdout();
+    }
+    // A panic must not unwind into Swift.
+    if std::panic::catch_unwind(crate::run).is_err() {
+        std::process::abort();
+    }
+}
+
 /// # Safety
 /// `data_dir` is a C string; the functions stay valid for good.
 #[unsafe(no_mangle)]
