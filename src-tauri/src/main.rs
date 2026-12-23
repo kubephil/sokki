@@ -38,6 +38,13 @@ fn main() {
     if sokki_app_lib::meeting::diarize_worker::is_invocation() {
         std::process::exit(sokki_app_lib::meeting::diarize_worker::run());
     }
+    // Live speakers during a meeting (Sortformer's stream, on the GPU).
+    if sokki_app_lib::meeting::stream_worker::is_invocation() {
+        std::process::exit(sokki_app_lib::meeting::stream_worker::run());
+    }
+
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
 
     let cli_args = CliArgs::parse();
     if cli_args.print_default_settings {
@@ -45,4 +52,41 @@ fn main() {
         return;
     }
     sokki_app_lib::run(cli_args)
+}
+
+/// sokki.exe is a GUI app with no console of its own, so what the command
+/// line prints (--help, --transcribe-file, --list-devices, …) went nowhere in
+/// a terminal (KNOWN_ISSUES W2). For those flags, write to the terminal that
+/// started it. Output that is already redirected stays where it goes.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    const PRINTS: &[&str] = &[
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "--transcribe-file",
+        "--list-devices",
+        "--list-models",
+        "--print-default-settings",
+    ];
+    let prints = std::env::args().skip(1).any(|a| {
+        PRINTS
+            .iter()
+            .any(|p| a == *p || a.starts_with(&format!("{p}=")))
+    });
+    if !prints {
+        return;
+    }
+    // SAFETY: plain Win32 calls without pointers.
+    unsafe {
+        let redirected =
+            GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }

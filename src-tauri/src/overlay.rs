@@ -54,8 +54,65 @@ const OVERLAY_HEIGHT: f64 = 50.0;
 // Actual is 394x118, just a little extra
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
+// With the dictation cleanup on, the live panel shows six lines instead of
+// three, so the cleaned text stays in view while the newest words follow it
+// (Robin, 26.11.2026). The text area is the window height less 60.
+const OVERLAY_STREAM_TALL_HEIGHT: f64 = 184.0;
+
+/// The live panel is tall: the dictation cleanup is on.
+static TALL_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether the live panel is tall (the dictation cleanup is on); the
+/// next dictation's panel has that height.
+pub fn set_tall_live(tall: bool) {
+    TALL_LIVE.store(tall, Ordering::Relaxed);
+}
 
 const NOTICE_STATE: &str = "notice";
+/// The dictionary pill after a typed word (`dictionary.rs`): a little wider than
+/// the compact pill, for the word and its button.
+const WORD_STATE: &str = "word";
+const OVERLAY_WORD_WIDTH: f64 = 640.0;
+/// How long the dictionary pill holds before it fades. The time stands still
+/// while the mouse is on it and goes on when it leaves (Robin, 29.11.2026: "Auf
+/// 5 Sekunden bitte, das reicht, und dann bei hover auf der Pille dalassen";
+/// 30.11.2026: "Hovering on disappearing boxes should always freeze the
+/// timer"; `crate::hover_timer`).
+pub const WORD_HOLD: Duration = Duration::from_secs(5);
+/// The mouse is over what the overlay holds (the dictionary pill or a notice).
+static OVERLAY_HOVER: AtomicBool = AtomicBool::new(false);
+/// What the pointer tracker last reported for the held surface. Reset with
+/// every new surface, so the tracker reports a mouse that is already on it.
+static TRACKED_HOLD: AtomicBool = AtomicBool::new(false);
+/// The latest dictionary pill (its show generation).
+static WORD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Holds the surface just shown (show generation `generation`) for `total`,
+/// standing still while the mouse is on it, then hides the overlay unless
+/// something newer showed. Blocks; call it on its own thread. The page gets
+/// `overlay-hold` with every hold and release, for the dictionary pill's bar.
+fn hold_then_hide(handle: &AppHandle, generation: u64, total: Duration) {
+    let page = handle.clone();
+    let end = crate::hover_timer::run(
+        total,
+        || Some(OVERLAY_HOVER.load(Ordering::SeqCst)),
+        || OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation,
+        |status| {
+            let _ = page.emit_to("recording_overlay", "overlay-hold", status);
+        },
+    );
+    if end == crate::hover_timer::End::Expired {
+        hide_recording_overlay(handle);
+    }
+}
+
+/// A new surface that holds is on the overlay: forget the mouse of the last
+/// one; the tracker reports it again within a tick. Main thread.
+fn new_held_surface() {
+    OVERLAY_HOVER.store(false, Ordering::SeqCst);
+    TRACKED_HOLD.store(false, Ordering::SeqCst);
+}
+
 const LIVE_NOTICE_STATE: &str = "live_notice";
 
 /// How long a notice holds before the overlay fades it.
@@ -78,7 +135,14 @@ fn notice_state(session_is_live: bool) -> &'static str {
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
     if is_live_state(state) {
-        (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
+        let height = if TALL_LIVE.load(Ordering::Relaxed) {
+            OVERLAY_STREAM_TALL_HEIGHT
+        } else {
+            OVERLAY_STREAM_HEIGHT
+        };
+        (OVERLAY_STREAM_WIDTH, height)
+    } else if state == WORD_STATE {
+        (OVERLAY_WORD_WIDTH, OVERLAY_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
     }
@@ -515,6 +579,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         {
             Ok(panel) => {
                 panel.hide();
+                start_pointer_tracking(app_handle);
             }
             Err(e) => {
                 log::error!("Failed to create recording overlay panel: {}", e);
@@ -529,7 +594,11 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // so the common overlay-disabled case never pays for a main-thread hop.
     let settings = settings::get_settings(app_handle);
     // Test mode shows nothing on Robin's screen; its live text goes to the log.
-    if settings.overlay_style == OverlayStyle::None || crate::test_mic::active() {
+    if settings.overlay_style == OverlayStyle::None
+        || (crate::test_mic::active()
+            && !crate::test_mic::show_windows()
+            && !crate::test_mic::pill_off_screen())
+    {
         return;
     }
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
@@ -605,9 +674,19 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
             };
             let pos_calc_elapsed = pos_started.elapsed() - set_pos_elapsed;
 
+            #[cfg(target_os = "macos")]
+            if crate::test_mic::pill_off_screen() {
+                crate::floating::park_off_screen(&overlay_window);
+            }
             let show_started = std::time::Instant::now();
             let _ = overlay_window.show();
             let show_elapsed = show_started.elapsed();
+            // `tauri-nspanel` sets the non-activating style afterwards, which
+            // alone doesn't keep a click on the pill's X from bringing Sokki
+            // forward. Done at every show: set at launch, while the pill is
+            // hidden, the window server's tag didn't always arrive.
+            #[cfg(target_os = "macos")]
+            crate::floating::keep_focus(&overlay_window);
 
             // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
             #[cfg(target_os = "windows")]
@@ -672,7 +751,8 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
 }
 
 /// Shows `notice` in place of the session's overlay and fades it after
-/// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
+/// [`NOTICE_HOLD`] (standing still under the mouse) unless something newer
+/// has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
 pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
@@ -691,10 +771,138 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
 
         let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
+        new_held_surface();
+        std::thread::spawn(move || hold_then_hide(&handle, generation, NOTICE_HOLD));
+    });
+}
+
+/// What the dictionary pill shows: `offer` ("add Quorbit?"), `added` or `kept`
+/// (a fix undone with Backspace, the word now in the Wörterbuch), `typo` (`word`
+/// typed, `long` the known word one letter away), `typofix` (`word` is written
+/// `long` from now on), `english` (which English to write: `word` American,
+/// `long` British) and `english_set` (`word` is written `long` from now on).
+/// After the word judge (`word_judge.rs`): `judged_fix` (`word` typed is written
+/// `long` from now on), `judged_add` (`word` typed, `long` now in the Wörterbuch)
+/// and `judged_many` (counts in `fixes` and `words`).
+#[derive(Clone, Default, serde::Serialize)]
+pub struct WordPill {
+    pub kind: &'static str,
+    pub word: String,
+    /// the long form: Sokki's guess on an offer for a short word ("Abkürzung …"),
+    /// or the long form of an abbreviation just set
+    pub long: Option<String>,
+    /// `english`: the spelling typed more often, "american" or "british" (blue,
+    /// ⌃⌥W); `english_set`: the one just set
+    pub prefer: Option<&'static str>,
+    /// `judged_many`: how many typo fixes and new words one check of the word judge
+    /// learned (`word_judge.rs`)
+    pub fixes: u32,
+    pub words: u32,
+}
+
+/// Shows the dictionary pill where the dictation pill sits, for [`WORD_HOLD`].
+/// Never over a dictation, with the overlay off, or in test mode. Returns
+/// whether it shows.
+pub fn show_word_pill(app_handle: &AppHandle, pill: WordPill) -> bool {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed)
+        || is_session_showing()
+        || (crate::test_mic::active() && !crate::test_mic::show_windows())
+    {
+        return false;
+    }
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let _ = handle.emit_to("recording_overlay", "overlay-word", pill);
+        show_overlay_state_on_main(&handle, WORD_STATE);
+        let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+        OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
+        WORD_GENERATION.store(generation, Ordering::SeqCst);
+        new_held_surface();
         std::thread::spawn(move || {
-            std::thread::sleep(NOTICE_HOLD);
-            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
-                hide_recording_overlay(&handle);
+            hold_then_hide(&handle, generation, WORD_HOLD);
+            // ⌃⌥W is the app's again, unless a newer dictionary pill took it
+            if WORD_GENERATION.load(Ordering::SeqCst) == generation {
+                sokki_keys::stop_catching();
+            }
+        });
+    });
+    true
+}
+
+/// The mouse went over what the overlay holds (the dictionary pill or a
+/// notice: its time stands still) or left it (the time goes on). From the
+/// pointer tracker, and from the page while Sokki is in front.
+#[tauri::command]
+#[specta::specta]
+pub fn word_pill_hover(over: bool) {
+    OVERLAY_HOVER.store(over, Ordering::SeqCst);
+}
+
+/// What the overlay page can be clicked on, and the card that holds while
+/// the mouse is on it (the dictionary pill or a notice), in page pixels; see `crate::pointer`.
+#[derive(Default)]
+struct PointerRegions {
+    click: Vec<crate::pointer::Rect>,
+    hold: Option<crate::pointer::Rect>,
+}
+
+static POINTER_REGIONS: std::sync::Mutex<PointerRegions> = std::sync::Mutex::new(PointerRegions {
+    click: Vec::new(),
+    hold: None,
+});
+
+/// The overlay page sends where its buttons (and a notice to dismiss) and
+/// the dictionary pill's card are, whenever that changes; empty once hidden.
+#[tauri::command]
+#[specta::specta]
+pub fn overlay_pointer_regions(
+    click: Vec<crate::pointer::Rect>,
+    hold: Option<crate::pointer::Rect>,
+) {
+    if let Ok(mut regions) = POINTER_REGIONS.lock() {
+        *regions = PointerRegions { click, hold };
+    }
+}
+
+/// While the overlay page has clickable parts: the pointing hand over them,
+/// and the dictionary pill or a notice held while the mouse is on it. The page gets no
+/// mouse moves of its own (`crate::pointer`), so its CSS cursor and
+/// `onMouseEnter` don't fire while another app is in front.
+#[cfg(target_os = "macos")]
+fn start_pointer_tracking(app_handle: &AppHandle) {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static POINTER: std::sync::Mutex<crate::pointer::Tracker> =
+        std::sync::Mutex::new(crate::pointer::Tracker::new());
+    let handle = app_handle.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(33));
+        let any = POINTER_REGIONS
+            .lock()
+            .map(|r| !r.click.is_empty() || r.hold.is_some())
+            .unwrap_or(false);
+        // One more pass after the regions went away, to drop the hand.
+        if !any && !ACTIVE.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        ACTIVE.store(any, Ordering::Relaxed);
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let mouse = app
+                .get_webview_window("recording_overlay")
+                .filter(|w| w.is_visible().unwrap_or(false))
+                .and_then(|w| crate::pointer::mouse_in_page(&w));
+            let (over, hold) = match (mouse, POINTER_REGIONS.lock()) {
+                (Some(p), Ok(r)) => (
+                    r.click.iter().any(|c| c.contains(p)),
+                    r.hold.is_some_and(|h| h.contains(p)),
+                ),
+                _ => (false, false),
+            };
+            if let Ok(mut pointer) = POINTER.lock() {
+                pointer.update("dictation", over);
+            }
+            if TRACKED_HOLD.swap(hold, Ordering::SeqCst) != hold {
+                word_pill_hover(hold);
             }
         });
     });
@@ -780,6 +988,7 @@ static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    overlay_pointer_regions(Vec::new(), None);
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,

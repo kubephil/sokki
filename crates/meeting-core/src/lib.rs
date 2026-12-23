@@ -22,15 +22,23 @@
 use serde::{Deserialize, Serialize};
 
 pub mod aec;
+pub mod cite;
+pub mod cli_llm;
 pub mod dedup;
 pub mod echo;
+pub mod fix_word;
 pub mod lang;
 pub mod live;
+pub mod name_check;
 pub mod note;
+pub mod own_notes;
 pub mod pipeline;
+pub mod quick_speakers;
 pub mod share;
 pub mod stitch;
 pub mod summary;
+pub mod summary_names;
+pub mod tags;
 
 /// All audio handed to this crate is 16 kHz mono f32 in [-1, 1].
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -161,6 +169,10 @@ pub struct ActionItem {
 pub struct MeetingSummary {
     /// Short title, a few words.
     pub title: String,
+    /// One or two sentences on top of the notes: the outcome, what someone
+    /// who missed the meeting needs first. Empty in notes from before it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tldr: String,
     /// A few sentences or bullet points, in the meeting's language.
     pub summary: String,
     #[serde(default)]
@@ -177,6 +189,12 @@ pub trait Summarizer: Send + Sync {
 /// Facts about the meeting itself, for the note's frontmatter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeetingMeta {
+    /// The meeting's stable id: its folder name ("meeting-20261117-140251-015").
+    /// Written into the note's frontmatter as `id:`, so the note, its folder
+    /// and the index (`crates/sokki-index`) refer to each other. Never
+    /// changes when the note is renamed or retitled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Local start time, RFC 3339, e.g. "2026-11-17T14:03:00+01:00".
     pub started_at: String,
     pub duration_s: f64,

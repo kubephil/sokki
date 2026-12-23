@@ -1,6 +1,20 @@
 fn main() {
+    // `cfg(meetings)`: the platforms with meeting notes (macOS, Windows).
+    // One name for the gate, so a third platform is one line here.
+    println!("cargo::rustc-check-cfg=cfg(meetings)");
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos") | Ok("windows")
+    ) {
+        println!("cargo:rustc-cfg=meetings");
+    }
+
+    // The host cfg says where the build runs; the env var says what it
+    // builds for (a cross check of the Windows app runs on a Mac).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    build_apple_intelligence_bridge();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_apple_intelligence_bridge();
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_system_audio_bridge();
@@ -9,6 +23,8 @@ fn main() {
     }
 
     google_oauth_client();
+
+    build_sha();
 
     generate_tray_translations();
 
@@ -905,4 +921,31 @@ fn google_oauth_client() {
             }
         }
     }
+}
+
+/// `SOKKI_BUILD_SHA`: the commit this binary is built from. Crash reports carry it (`usage.rs`) so a panic's
+/// file:line can be looked up in the source that was actually built.
+fn build_sha() {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(sha) = git(&["rev-parse", "--short=10", "HEAD"]) else {
+        return;
+    };
+    // Rebuild the value when HEAD moves (works in worktrees too).
+    if let Some(p) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    if let Some(head_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(p) = git(&["rev-parse", "--git-path", &head_ref]) {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    println!("cargo:rustc-env=SOKKI_BUILD_SHA={sha}");
 }

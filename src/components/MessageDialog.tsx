@@ -4,6 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { commands, type MessageView } from "@/bindings";
 import { useMeetingStore } from "@/stores/meetingStore";
+import { useCardStore } from "@/stores/cardStore";
+import { useModelStore } from "@/stores/modelStore";
+import { notify } from "@/stores/noticeStore";
+import { CURATED_ASR } from "@/lib/models/catalog";
+import { repoIdOf } from "@/lib/models/retired";
 
 /**
  * An important message from Sokki: a window in the app the user answers
@@ -39,11 +44,46 @@ export const MessageDialog: React.FC<{ firstStart: boolean }> = ({
   }, [firstStart, load]);
 
   const shown = message && !recording && !firstStart;
+  const setShown = useCardStore((s) => s.setShown);
   useEffect(() => {
     if (shown) primary.current?.focus();
-  }, [shown]);
+    setShown("message", !!shown);
+  }, [shown, setShown]);
 
   if (!shown || !message) return null;
+
+  // A better model for this Mac: the Models page opens at once and shows the
+  // download (through sokki.org, which counts it); Sokki switches to the
+  // model when it's on disk. Only a failure says anything more.
+  const useModel = async (catalogId: string) => {
+    window.dispatchEvent(
+      new CustomEvent("sokki-open-section", { detail: "models" }),
+    );
+    const store = useModelStore.getState();
+    const entry = CURATED_ASR.find((m) => m.id === catalogId);
+    const info = store.models.find(
+      (m) => entry && repoIdOf(m) === entry.repository,
+    );
+    const ok =
+      !!info &&
+      (info.is_downloaded || (await store.downloadModel(info.id))) &&
+      (await store.selectModel(info.id));
+    if (!ok)
+      notify({
+        title: t("sokki.message.modelFailed", {
+          name: entry?.name ?? catalogId,
+        }),
+        level: "warning",
+        // Where to try again, one click (docs/design/fix-in-place.md).
+        action: {
+          label: t("fix.openModels"),
+          onClick: () =>
+            window.dispatchEvent(
+              new CustomEvent("sokki-open-section", { detail: "models" }),
+            ),
+        },
+      });
+  };
 
   const answer = (a: "later" | "done") => {
     setMessage(null);
@@ -51,7 +91,8 @@ export const MessageDialog: React.FC<{ firstStart: boolean }> = ({
   };
   const act = () => {
     answer("done");
-    if (message.action_url) void openUrl(message.action_url);
+    if (message.action_model) void useModel(message.action_model);
+    else if (message.action_url) void openUrl(message.action_url);
     else if (message.action_update)
       // Installs when one is ready (never while something records or is
       // processed); otherwise looks for it now.
@@ -101,7 +142,7 @@ export const MessageDialog: React.FC<{ firstStart: boolean }> = ({
             ref={primary}
             type="button"
             onClick={message.action_label ? act : () => answer("done")}
-            className="h-8 px-3.5 rounded-[10px] bg-background-ui text-white text-[13px] font-medium hover:bg-background-ui/90 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-logo-primary"
+            className="h-8 px-3.5 rounded-[10px] bg-background-ui text-white text-[13px] font-medium hover:bg-background-ui-hover cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-logo-primary"
           >
             {message.action_label ?? t("sokki.message.ok")}
           </button>

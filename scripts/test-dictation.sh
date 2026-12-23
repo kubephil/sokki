@@ -8,12 +8,39 @@
 #
 #   scripts/test-dictation.sh --build          # build the test app (once per code change)
 #   PROFILE=release scripts/test-dictation.sh --build  # … with the shipping profile
+#   TARGET=x86_64-apple-darwin TEST_ID=org.sokki.testintel TEST_NAME="Sokki Test Intel" \
+#     scripts/test-dictation.sh --build         # … the Intel build (runs here under Rosetta:
+#                                               # checks it works, not how fast)
+#   SOKKI_SHARED_TARGET=1 scripts/test-dictation.sh --build  # … in the build folder all
+#                                               # checkouts share (scripts/target-dir.sh)
 #   scripts/test-dictation.sh                  # a German sentence spoken by `say` (to a file, silent)
 #   scripts/test-dictation.sh audio.wav [12]   # your own 16 kHz mono WAV, stop after 12 s
 #   OVERLAY=none scripts/test-dictation.sh ...  # the same run without live text (A/B)
 #   CLEANUP=1 scripts/test-dictation.sh ...     # with the dictation cleanup on
+#   CLEANUP=1 PIECE=60 scripts/test-dictation.sh ... # … live pieces of 60 words (default 30)
+#   CLEANUP=1 CLAUDE=1 scripts/test-dictation.sh ... # … cleaned by the person's Claude Code
+#                                               # (CLAUDE_MODEL=haiku|sonnet; real calls, made-up text only)
+#   CLEANUP=1 INSTANT=blind scripts/test-dictation.sh ... # … the instant paste for a field
+#                                               # Sokki can't read (keys instead of Accessibility)
+#   CLEANUP=1 INSTANT=1 scripts/test-dictation.sh ... # … the instant paste: logs the
+#                                               # draft ("first paste") and the edit
 #   (needs Sokki's cleanup model; the "not pasted" line then shows the
 #   cleaned text, "live text" the transcript)
+#   MODEL_OFFER=1 scripts/test-dictation.sh ... # put up the "new speech model" message
+#                                               # (`model_offer.rs`) whatever the Mac
+#   PASTE_READ_MS=2000 PASTE_OUT=f.txt scripts/test-dictation.sh ... # a real clipboard
+#                                               # paste, read by a stand-in for a busy app
+#                                               # 2 s later (writes what it got to f.txt;
+#                                               # LEGACY_PASTE=1: the old fixed-delay path).
+#                                               # Uses the Mac's clipboard: scripts/test-paste-under-load.sh
+#   HOOKS=dir scripts/test-dictation.sh ...     # run the hooks in dir/hooks.toml (HOOKS.md)
+#                                               # and print each run's log
+#   WRITE=1 SCREEN=screen.json scripts/test-dictation.sh instruction.wav
+#                                               # writing mode (beta, `writing.rs`): the
+#                                               # recording is an instruction, SCREEN stands in
+#                                               # for the app in front (made-up JSON: app,
+#                                               # selection, field, window); logs the draft.
+#                                               # CALENDAR=events.json: made-up calendar
 #   SOKKI_TEST_LLM=1 scripts/test-dictation.sh  # also start the built-in language
 #                                               # model once (bundled server, Sokki's
 #                                               # downloaded model, linked, not copied)
@@ -62,20 +89,29 @@ if [[ "${1:-}" == "--build" ]]; then
     export APPLE_SIGNING_IDENTITY="-"
   fi
   source "$REPO/scripts/build-lock.sh"
+  source "$REPO/scripts/target-dir.sh"
+  sokki_target_dir
   build_lock_acquire
   "$REPO/scripts/build-llama-server.sh"
   # PROFILE: fastrelease (default; no LTO, see src-tauri/Cargo.toml) or
   # release (exactly what scripts/release.sh ships, several times slower).
   PROFILE="${PROFILE:-fastrelease}"
-  (cd "$REPO" && bun run tauri build --bundles app \
+  # TARGET: another architecture (x86_64-apple-darwin: Intel Macs).
+  TARGET_ARGS=() OUT_DIR="$TARGET_DIR/$PROFILE"
+  if [[ -n "${TARGET:-}" ]]; then
+    TARGET_ARGS=(--target "$TARGET") OUT_DIR="$TARGET_DIR/$TARGET/$PROFILE"
+  fi
+  (cd "$REPO" && bun run tauri build --bundles app ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
     --config src-tauri/brands/sokki/tauri.conf.json \
     --config "{\"identifier\":\"$ID\",\"productName\":\"$NAME\",\"bundle\":{\"createUpdaterArtifacts\":false}}" \
     -- --profile "$PROFILE")
-  build_lock_release
+  # Copy the app out before freeing the slot: in a shared build folder the
+  # next queued build overwrites the bundle.
   quit_test_app
   mkdir -p "$HOME/Applications"
   rm -rf "$TESTAPP"
-  cp -R "$REPO/src-tauri/target/$PROFILE/bundle/macos/$NAME.app" "$TESTAPP"
+  cp -R "$OUT_DIR/bundle/macos/$NAME.app" "$TESTAPP"
+  build_lock_release
   echo "Built $TESTAPP"
   exit 0
 fi
@@ -96,15 +132,22 @@ HOLD="${2:-$(echo "$LENGTH + 1" | bc)}"
 
 # The test app's settings: Robin's, minus everything that reaches outside it.
 mkdir -p "$DATA"
-jq --arg overlay "${OVERLAY:-live}" --argjson cleanup "$([[ -n "${CLEANUP:-}" ]] && echo true || echo false)" '.settings.onboarding_completed = true
+jq --arg overlay "${OVERLAY:-live}" --argjson cleanup "$([[ -n "${CLEANUP:-}" ]] && echo true || echo false)" \
+  --argjson claude "$([[ -n "${CLAUDE:-}" ]] && echo true || echo false)" --arg claude_model "${CLAUDE_MODEL:-}" \
+  --argjson write "$([[ -n "${WRITE:-}" ]] && echo true || echo false)" \
+  --argjson paste "$([[ -n "${PASTE_READ_MS:-}" ]] && echo true || echo false)" '.settings.onboarding_completed = true
   | .settings.dictation_cleanup_enabled = $cleanup
+  | .settings.dictation_cleanup_cli = $claude
+  | .settings.dictation_cleanup_cli_model = $claude_model
   | .settings.start_hidden = true
   | .settings.autostart_enabled = false
   | .settings.update_checks_enabled = false
   | .settings.show_tray_icon = false
   | .settings.overlay_style = $overlay
   | .settings.meetings.detection_enabled = false
-  | .settings.meetings.phone_link_enabled = false' "$SOKKI_SETTINGS" > "$DATA/settings_store.json"
+  | .settings.meetings.phone_link_enabled = false
+  | .settings.writing_beta = $write
+  | if $paste then .settings.paste_method = "ctrl_v" | .settings.clipboard_handling = "dont_modify" else . end' "$SOKKI_SETTINGS" > "$DATA/settings_store.json"
 
 # Never start a build that could still reset a macOS permission.
 if strings "$TESTAPP/Contents/MacOS/sokki" | grep -q /usr/bin/tccutil; then
@@ -120,10 +163,14 @@ fi
 
 LLM_ENV=()
 if [[ -n "${SOKKI_TEST_LLM:-}" ]]; then
-  MODEL="$HOME/Library/Application Support/$REAL_ID/meeting-models/llm/Qwen3.5-9B-Q4_K_M.gguf"
-  [[ -f "$MODEL" ]] || { echo "Sokki has not downloaded the language model yet." >&2; exit 1; }
-  mkdir -p "$DATA/meeting-models/llm"
-  [[ -f "$DATA/meeting-models/llm/$(basename "$MODEL")" ]] || ln "$MODEL" "$DATA/meeting-models/llm/"
+  # Sokki's downloaded language model (Gemma 4 E4B and its draft model),
+  # linked, not copied.
+  REAL_LLM="$HOME/Library/Application Support/$REAL_ID/meeting-models/llm"
+  for f in gemma-4-E4B-it-Q4_K_M.gguf mtp-gemma-4-E4B-it.gguf; do
+    [[ -f "$REAL_LLM/$f" ]] || { echo "Sokki has not downloaded the language model yet." >&2; exit 1; }
+    mkdir -p "$DATA/meeting-models/llm"
+    [[ -f "$DATA/meeting-models/llm/$f" ]] || ln "$REAL_LLM/$f" "$DATA/meeting-models/llm/"
+  done
   LLM_ENV=(--env SOKKI_TEST_LLM=1)
 fi
 
@@ -140,13 +187,28 @@ done
 quit_test_app
 sleep 1
 FROM=$(($(stat -f %z "$LOG" 2>/dev/null || echo 0) + 1))
+BEGUN=$(mktemp)
 # The app starts the dictation itself 3 s after launch and stops it after HOLD.
 echo "Dictating ${LENGTH}s of audio, stopping after ${HOLD}s…"
-open -g --env SOKKI_TEST_MIC="$WAV" --env SOKKI_TEST_HOLD_S="$HOLD" ${LLM_ENV[@]+"${LLM_ENV[@]}"} -a "$TESTAPP"
-for _ in $(seq 1 240); do
-  tail -c +"$FROM" "$LOG" 2>/dev/null | grep -q "Test mode, not pasted" && break
+open -g --env SOKKI_TEST_MIC="$WAV" --env SOKKI_TEST_HOLD_S="$HOLD" ${LLM_ENV[@]+"${LLM_ENV[@]}"} \
+  ${PIECE:+--env SOKKI_TEST_PIECE_WORDS="$PIECE"} \
+  ${CHUNK:+--env SOKKI_TEST_CHUNK_S="$CHUNK"} \
+  ${THREADS:+--env SOKKI_TEST_DECODE_THREADS="$THREADS"} \
+  ${INSTANT:+--env SOKKI_TEST_INSTANT_PASTE="$INSTANT"} \
+  ${PASTE_READ_MS:+--env SOKKI_TEST_PASTE="$PASTE_READ_MS"} \
+  ${PASTE_OUT:+--env SOKKI_TEST_PASTE_OUT="$PASTE_OUT"} \
+  ${LEGACY_PASTE:+--env SOKKI_TEST_LEGACY_PASTE=1} \
+  ${WRITE:+--env SOKKI_TEST_WRITE=1} \
+  ${MODEL_OFFER:+--env SOKKI_TEST_MODEL_OFFER=1} \
+  ${CALENDAR:+--env SOKKI_TEST_CALENDAR="$(cd "$(dirname "$CALENDAR")" && pwd)/$(basename "$CALENDAR")"} \
+  ${SCREEN:+--env SOKKI_TEST_WRITING_SCREEN="$(cd "$(dirname "$SCREEN")" && pwd)/$(basename "$SCREEN")"} \
+  ${HOOKS:+--env SOKKI_HOOKS_DIR="$(cd "$HOOKS" && pwd)"} -a "$TESTAPP"
+# Wait for the paste: the dictation itself, then up to 60 s more.
+for _ in $(seq 1 $(( (${HOLD%.*} + 63) * 2 ))); do
+  tail -c +"$FROM" "$LOG" 2>/dev/null | grep -qE "Test mode, (not pasted|edited|paste outcome)|Instant paste: (left|nothing|the cleanup failed)" && break
   sleep 0.5
 done
+sleep 1  # the lines logged right after the paste
 if [[ -n "${SOKKI_TEST_LLM:-}" ]]; then
   for _ in $(seq 1 240); do
     tail -c +"$FROM" "$LOG" 2>/dev/null | grep -qE "language model (done|did not start)" && break
@@ -154,9 +216,25 @@ if [[ -n "${SOKKI_TEST_LLM:-}" ]]; then
   done
 fi
 
+if [[ -n "${HOOKS:-}" ]]; then
+  # The queued hooks (dictation.done) run after the paste.
+  for _ in $(seq 1 60); do
+    tail -c +"$FROM" "$LOG" 2>/dev/null | grep -qE "Hooks: .* on dictation.done " && break
+    sleep 0.5
+  done
+fi
+
 tail -c +"$FROM" "$LOG" \
-  | grep -E "Test mode|anguage model|Live text|Live long-form|previewed|Decoded long-form|chunks were decoded|not pasted|Dictation clean|ERROR|WARN" \
+  | grep -E "Test mode|reliable-paste|Paste: |anguage model|Live text|Live long-form|previewed|Decoded long-form|chunks were decoded|not pasted|Dictation clean|Instant paste|Claude Code|Hook|ERROR|WARN" \
   | grep -v "Loaded settings"
+if [[ -n "${HOOKS:-}" ]]; then
+  # Each run's log: the hook's own output (the test's made-up data only).
+  for f in "$DATA/hooks/logs/"*; do
+    [[ -f "$f" && "$f" -nt "$BEGUN" ]] || continue
+    echo "--- $f"; cat "$f"
+  done
+fi
+rm -f "$BEGUN"
 
 quit_test_app
 # The summary model (SOKKI_TEST_LLM) and the cleanup model each run in a

@@ -11,27 +11,52 @@ pub mod brand;
 mod catalog;
 mod chinese_script;
 pub mod cli;
+#[cfg(windows)]
+mod cli_path;
 mod clipboard;
+mod coach;
 mod commands;
 mod config_watch;
 mod dictation_cleanup;
+mod dictionary;
 pub mod engine_supervisor;
+mod feedback;
+mod fix;
+mod floating;
 mod helpers;
+mod hooks;
+mod hover_timer;
 mod input;
+mod instant_paste;
+mod journal;
 mod language_detection;
 mod languages;
+mod learn_words;
 mod legacy_data;
 mod llm_client;
+#[cfg(any(target_os = "macos", windows))]
+mod local_api;
+mod local_index;
+mod machine;
+mod machine_profile;
 mod managers;
+mod meaning_index;
 pub mod meeting;
 mod memory;
 mod milestones;
+mod model_offer;
+mod notes_space;
 mod notices;
+mod optin;
 mod overlay;
 mod paste_tx;
+mod pointer;
 pub mod portable;
 #[cfg(target_os = "linux")]
 mod primary_selection;
+#[cfg(target_os = "macos")]
+mod quit;
+mod secrets;
 mod secure_input;
 mod settings;
 mod shortcut;
@@ -42,12 +67,17 @@ mod transcription_coordinator;
 mod transcription_hook;
 mod tray;
 mod tray_i18n;
+mod typo_share;
 mod usage;
 mod utils;
-#[cfg(target_os = "macos")]
+#[cfg(meetings)]
 pub mod video;
 pub mod voice_data;
 pub mod webkit_renderer;
+mod window_frame;
+mod word_judge;
+mod word_lists;
+mod writing;
 
 pub use cli::CliArgs;
 #[cfg(debug_assertions)]
@@ -123,11 +153,31 @@ fn build_console_filter() -> env_filter::Filter {
     builder.build()
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     // Test mode (SOKKI_TEST_MIC) runs without a window: nothing of it may
     // appear on Robin's screen, a permissions screen included (2026-11-20:
     // a Sokki Test without Accessibility kept showing one).
     if test_mic::active() {
+        // SOKKI_TEST_WINDOW=1: the window exists for Accessibility-driven
+        // tests but far off every screen and never focused, so tests run
+        // while Robin works (scripts/night/*, Robin 2026-11-30).
+        if test_mic::window() {
+            if let Some(w) = app.get_webview_window("main") {
+                floating::park_off_screen(&w);
+                let _ = w.show();
+                log::info!("Test mode: the main window is off-screen, for Accessibility tests");
+            }
+            return;
+        }
+        // SOKKI_TEST_SHOW_MAIN=1: the window shows on screen, unfocused, to
+        // be filmed window by window (the demo video for Google's review).
+        if std::env::var_os("SOKKI_TEST_SHOW_MAIN").is_some_and(|v| !v.is_empty()) {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                log::info!("Test mode: the main window shows, for a recording");
+            }
+            return;
+        }
         log::info!("Test mode: the main window stays hidden");
         return;
     }
@@ -157,6 +207,53 @@ fn show_main_window(app: &AppHandle) {
     );
 }
 
+/// The main window on screen, behind other apps and without bringing Sokki
+/// forward: how it comes back after an update when it was open but not in
+/// front (`window_frame::Comeback`). Main thread.
+fn show_main_window_behind(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if !test_mic::active() {
+        if let Some(w) = app.get_webview_window("main") {
+            if let Ok(ptr) = w.ns_window() {
+                // SAFETY: the live NSWindow behind `w`, on the main thread.
+                unsafe { &*(ptr as *const objc2_app_kit::NSWindow) }.orderBack(None);
+                return;
+            }
+        }
+    }
+    // Windows: shown without taking the focus from what the person is
+    // doing (an update nobody asked for restarts Sokki). Through tao, so its
+    // own visible state stays right (closing hides it again); the window is
+    // built unfocused (W8), so tao shows it with SW_SHOWNOACTIVATE.
+    #[cfg(target_os = "windows")]
+    if !test_mic::active() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            // Showing puts a window on top; send it to the back, as the Mac
+            // orders it back, without activating it.
+            if let Ok(hwnd) = w.hwnd() {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                };
+                // SAFETY: the live main window's handle, on the main thread.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )
+                };
+            }
+            return;
+        }
+    }
+    show_main_window(app);
+}
+
 /// Choose the macOS activation policy the process *launches* with.
 ///
 /// Must run between `build()` and `run()`: that is the only point where
@@ -171,13 +268,22 @@ fn show_main_window(app: &AppHandle) {
 /// the supported direction.
 ///
 /// Mirrors the show-window decision in `setup`: the app launches without a
-/// Dock icon only when it will start hidden (setting or `--start-hidden`) AND a
-/// tray icon is available (setting and not `--no-tray`). With no tray the Dock
-/// icon stays as the only way back into the app (#903). Headless one-shot
-/// runs are left alone.
+/// Dock icon only when it will start hidden (setting, `--start-hidden`, or back
+/// after an update with the window closed) AND a tray icon is available
+/// (setting and not `--no-tray`). With no tray the Dock
+/// icon stays as the only way back into the app (#903).
+///
+/// Headless one-shot runs (`--transcribe-file`, `--list-devices`,
+/// `--list-models`) launch as Prohibited: no Dock icon, no app-switcher entry,
+/// and they can never take focus. Left at the default Regular, every
+/// `sokki transcribe` registered a second "Sokki" Foreground app for the
+/// length of the run, so parallel transcriptions made Dock icons come and go
+/// (18.12.2026; check: `scripts/check-headless-no-dock.sh`). The transcription worker and the speaker workers exit in
+/// `main` before Tauri or AppKit start, so they never register at all.
 #[cfg(target_os = "macos")]
 fn apply_startup_activation_policy(app: &mut tauri::App, headless_mode: bool) {
     if headless_mode {
+        app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
         return;
     }
 
@@ -192,7 +298,8 @@ fn apply_startup_activation_policy(app: &mut tauri::App, headless_mode: bool) {
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         return;
     }
-    if should_hide && tray_available {
+    let closed_before = window_frame::comeback(app.handle()) == window_frame::Comeback::Closed;
+    if (should_hide || closed_before) && tray_available {
         log::info!("Starting hidden with tray available: launching as Accessory (no Dock icon)");
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
@@ -233,6 +340,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Initialize the managers. The audio recorder receives the streaming router
     // explicitly, so always-on microphone startup can wire live-preview frames
     // even before Tauri state is populated.
+    // The vocabulary swap's guard; loads in the background.
+    word_lists::start(app_handle);
     let model_manager =
         Arc::new(ModelManager::new(app_handle).expect("Failed to initialize model manager"));
     let transcription_manager = Arc::new(
@@ -251,7 +360,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
-    #[cfg(target_os = "macos")]
+    #[cfg(meetings)]
     {
         app_handle.manage(Arc::new(meeting::MeetingManager::default()));
         let meetings_root = app_handle
@@ -273,6 +382,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         }
         app_handle.manage(Arc::new(meeting::detect::DetectState::default()));
         app_handle.manage(Arc::new(meeting::chat_notice::ChatNoticeState::default()));
+        app_handle.manage(Arc::new(meeting::slack::SlackState::default()));
+        #[cfg(meetings)]
         app_handle.manage(Arc::new(video::VideoManager::default()));
     }
     app_handle.manage(tray::TrayState::new());
@@ -281,17 +392,72 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     config_watch::start(app_handle);
     meeting::memguard::start(app_handle);
     usage::init(app_handle);
+    optin::init(app_handle);
     voice_data::start_notice_watch(app_handle.clone());
+    model_offer::start(app_handle.clone());
+    // The person's hooks (HOOKS.md), after the meeting store exists.
+    hooks::start(app_handle);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(meetings)]
     {
         meeting::detect::sync_with_settings(app_handle);
+        meeting::auto::spawn(app_handle);
+        meeting::gcal_account::spawn(app_handle);
+        meeting::reminder::spawn(app_handle);
+        meeting::before_hooks::spawn(app_handle);
+        // Notes mails planned before a quit go out once they're due.
+        meeting::mail::start(app_handle);
+        // One person, one name: joins first-name and full-name records of
+        // the same person (meeting/voices.rs), then brings older meetings
+        // up to date (calendar event, speakers a known voice names), off
+        // the start path.
+        let handle = app_handle.clone();
+        std::thread::spawn(move || {
+            meeting::voices::join_name_variants(&handle);
+            meeting::voices::enrich_meetings(&handle);
+            // What the privacy choices no longer keep (30 days passed, a
+            // settings file edited while Sokki was closed).
+            voice_data::apply_meeting_clips(&handle);
+            meeting::voices::forget_other_voices(&handle);
+        });
+        // Speakers' samples go when their time is up; clips from meetings
+        // after 30 days. Checked every hour.
+        let handle = app_handle.clone();
+        std::thread::spawn(move || loop {
+            meeting::process::delete_old_samples(&handle);
+            voice_data::apply_meeting_clips(&handle);
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        });
+        // A click on one of Sokki's banners opens its window. (Windows:
+        // a toast's click launches Sokki, and single-instance shows it.)
+        #[cfg(target_os = "macos")]
+        {
+            let handle = app_handle.clone();
+            meeting::notify_macos::on_click(move || {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || show_main_window(&app));
+            });
+        }
         meeting::process::apply_retention(app_handle);
         meeting::process::set_builtin_llm_paths(app_handle);
+        meeting::process::move_to_gemma(app_handle);
         meeting::resume_interrupted(app_handle);
-        video::resume(app_handle);
+        #[cfg(meetings)]
+        {
+            video::resume(app_handle);
+            video::apply_retention(app_handle);
+        }
         meeting::process::retry_summaries(app_handle);
         meeting::phone_link::start_if_enabled(app_handle);
+        meeting::slack::keep_alive(app_handle);
+        // The `sokki` command line: the socket API, and the index it
+        // searches brought up to date in the background.
+        #[cfg(any(target_os = "macos", windows))]
+        local_api::start(app_handle);
+        #[cfg(windows)]
+        cli_path::ensure(app_handle);
+        local_index::refresh(app_handle);
+        commands::search::test_on_start(app_handle);
     }
 
     // Note: Shortcuts are NOT initialized here.
@@ -371,7 +537,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 show_main_window(app);
             }
             "notice" => {
+                // The window lists the notices; the footer that held them is
+                // gone since 2026-11-23, so the window opens the list itself.
                 show_main_window(app);
+                let _ = app.emit("show-notices", ());
             }
             "check_updates" => {
                 let settings = settings::get_settings(app);
@@ -383,7 +552,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             "copy_last_transcript" => {
                 tray::copy_last_transcript(app);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(meetings)]
             "meeting_toggle" => {
                 meeting::toggle_meeting(app, "the menu bar menu");
             }
@@ -450,6 +619,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Apply show_tray_icon setting
     let settings = settings::get_settings(app_handle);
+    overlay::set_tall_live(dictation_cleanup::active(app_handle));
     if !settings.show_tray_icon {
         tray::set_tray_visibility(app_handle, false);
     }
@@ -741,6 +911,10 @@ pub fn default_settings_json() -> String {
 }
 
 pub fn run(cli_args: CliArgs) {
+    // Toasts and the taskbar button belong to the installed Sokki.
+    #[cfg(target_os = "windows")]
+    meeting::notify_windows::set_app_id();
+
     // Avoid ggml-metal residency-set teardown assertions when a native engine
     // outlives the Tauri shutdown sequence (#1902). This must happen before
     // transcribe-cpp initializes its Metal device. Advanced users can restore
@@ -816,6 +990,13 @@ pub fn run(cli_args: CliArgs) {
             shortcut::delete_post_process_prompt,
             shortcut::set_post_process_selected_prompt,
             shortcut::update_custom_words,
+            journal::journal_stats,
+            journal::journal_open_folder,
+            journal::journal_delete_all,
+            journal::change_keep_what_i_write_setting,
+            learn_words::vocabulary_forget_learned,
+            learn_words::vocabulary_forget_heard_as,
+            learn_words::change_learn_words_setting,
             shortcut::suspend_all_bindings,
             shortcut::resume_all_bindings,
             shortcut::change_mute_while_recording_setting,
@@ -836,6 +1017,7 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_transcribe_accelerator_setting,
             shortcut::change_transcribe_gpu_device,
             shortcut::get_available_accelerators,
+            machine_profile::machine_profile,
             shortcut::native_keys::start_native_keys_recording,
             shortcut::native_keys::stop_native_keys_recording,
             secure_input::get_secure_input_status,
@@ -857,6 +1039,7 @@ pub fn run(cli_args: CliArgs) {
             commands::open_app_data_dir,
             commands::check_apple_intelligence_available,
             commands::initialize_enigo,
+            commands::test_mode,
             commands::initialize_shortcuts,
             commands::complete_onboarding,
             commands::models::get_available_models,
@@ -877,39 +1060,89 @@ pub fn run(cli_args: CliArgs) {
             commands::meeting::start_meeting_recording,
             commands::meeting::stop_meeting_recording,
             commands::meeting::is_meeting_recording,
+            commands::meeting::open_meeting_from_pill,
+            commands::meeting::meeting_page_shown,
+            commands::meeting::switch_meeting_microphone,
             commands::meeting::list_meetings,
             commands::meeting::open_meeting_note,
             commands::meeting::save_meeting_page,
             commands::meeting::meeting_mail_preview,
             commands::meeting::meeting_mail_send,
+            commands::meeting::meeting_mail_send_to,
+            commands::meeting::meeting_mail_hold,
+            commands::meeting::meeting_mail_release,
             commands::meeting::mail_setup,
             commands::meeting::mail_objections,
+            commands::meeting::auto_meeting_recent,
             commands::meeting::gmail_status,
             commands::meeting::gmail_connect,
             commands::meeting::gmail_disconnect,
+            commands::meeting::google_calendar_status,
+            commands::meeting::google_calendar_connect,
+            commands::meeting::google_calendar_disconnect,
             commands::meeting::mail_objection_add,
             commands::meeting::mail_objection_remove,
             commands::meeting::reprocess_meeting,
             commands::meeting::summarize_meeting,
+            commands::meeting::rewrite_meeting_summary,
+            commands::meeting::restore_meeting_summary,
+            commands::meeting::summarize_meeting_with,
+            commands::meeting::summary_wait,
             commands::meeting::is_supporter_code,
+            feedback::feedback_state,
+            feedback::feedback_start,
+            feedback::feedback_reset,
+            feedback::feedback_send,
+            feedback::feedback_bounty_start,
+            feedback::feedback_bounty_reopen,
+            feedback::sponsor_url,
+            commands::meeting::supporter_slack_url,
             commands::meeting::sokki_line,
+            commands::meeting::chat_notice_default_line,
             commands::meeting::delete_meeting,
             commands::meeting::set_meeting_settings,
             commands::meeting::meeting_llm_status,
+            commands::meeting::find_llm_clis,
+            commands::meeting::claude_logins,
+            commands::meeting::open_cli_login,
+            commands::meeting::set_up_llm_cli,
+            commands::meeting::retry_cli_now,
             commands::meeting::get_meeting_note,
+            commands::meeting::get_meeting_notes,
+            commands::meeting::set_meeting_notes,
+            commands::meeting::new_note,
+            commands::meeting::start_meeting_from_note,
             commands::meeting::meeting_prompt_answer,
+            commands::meeting::meeting_reminder_action,
+            commands::meeting::meeting_calendar_access,
             commands::video::start_meeting_with_screen,
             commands::video::video_list,
             commands::video::video_reveal,
             commands::video::screen_permission,
             commands::video::request_screen_permission,
+            commands::video::screen_permission_asking,
+            commands::video::screen_permission_answer,
+            commands::video::screen_permission_offered,
+            commands::video::screen_permission_reveal,
+            commands::video::toggle_meeting_screen,
+            commands::video::meeting_screen_on,
+            commands::video::meeting_screen_choice,
             commands::meeting::request_system_audio_permission,
             commands::voice::voice_data_stats,
             commands::voice::usage_totals,
             commands::voice::pending_message,
             commands::voice::answer_message,
-            commands::voice::voice_data_set_choices,
+            commands::voice::voice_data_set_choice,
+            commands::voice::optin_due,
+            commands::voice::optin_shown,
+            commands::voice::optin_answer,
+            commands::voice::optin_setup_due,
+            commands::voice::optin_setup_answer,
+            commands::voice::error_report_offer,
+            commands::voice::send_error_report,
+            commands::voice::crash_report_offer,
             commands::voice::usage_setup_step,
+            commands::voice::test_simulated_permissions,
             commands::voice::voice_data_forget,
             commands::voice::voice_data_answer_buyer,
             commands::voice::voice_data_delete,
@@ -918,25 +1151,138 @@ pub fn run(cli_args: CliArgs) {
             commands::meeting::qr_code_svg,
             commands::milestone::get_milestone,
             commands::milestone::close_milestone,
+            commands::milestone::get_star_ask,
+            commands::milestone::close_star_ask,
             commands::milestone::save_picture,
             commands::meeting::get_phone_link_info,
             commands::meeting::renew_phone_link_code,
             commands::meeting::remove_paired_phone,
+            commands::meeting::slack_status,
+            commands::meeting::slack_connect,
+            commands::meeting::slack_cancel_connect,
+            commands::meeting::slack_disconnect,
             commands::meeting::start_ollama,
             commands::meeting::pull_meeting_llm,
             dictation_cleanup::dictation_cleanup_model,
             dictation_cleanup::download_dictation_cleanup_model,
             dictation_cleanup::change_dictation_cleanup_setting,
+            dictation_cleanup::change_dictation_cleanup_cli_setting,
+            dictation_cleanup::change_dictation_cleanup_cli_model_setting,
             autocorrect::change_autocorrect_setting,
+            autocorrect::change_autocorrect_add_words_setting,
+            dictionary::dictionary_add_word,
+            dictionary::dictionary_remove_word,
+            dictionary::dictionary_decline_word,
+            dictionary::dictionary_edit_word,
+            dictionary::dictionary_make_abbreviation,
+            dictionary::dictionary_remove_abbreviation,
+            dictionary::dictionary_set_abbreviations,
+            dictionary::dictionary_abbreviation_guess,
+            dictionary::dictionary_set_english,
+            dictionary::change_english_spelling_setting,
+            dictionary::dictionary_fix_typo,
+            dictionary::dictionary_add_typo_fix,
+            word_judge::word_judge_learned,
+            word_judge::word_judge_undo,
+            word_judge::word_judge_undo_on_pill,
+            word_judge::word_judge_edit,
+            word_judge::word_judge_show,
+            dictionary::dictionary_remove_typo_fix,
+            dictionary::dictionary_repeated_typos,
+            dictionary::dictionary_abbreviation_suggestions,
+            dictionary::macos_text_replacements,
+            overlay::word_pill_hover,
+            overlay::overlay_pointer_regions,
+            pointer::pointer_areas,
             commands::meeting::summary_model_setup,
             commands::meeting::start_sample_meeting,
             commands::meeting::stop_sample_meeting,
             commands::meeting::meeting_live_transcript,
+            commands::meeting::meeting_early_transcript,
+            commands::meeting::meeting_mail_send_later,
             commands::meeting::rename_meeting_speaker,
+            commands::meeting::meeting_word_places,
+            commands::meeting::fix_meeting_word,
+            commands::meeting::undo_fix_meeting_word,
+            commands::meeting::set_name_fix_undone,
+            commands::meeting::dictation_word_places,
+            commands::meeting::fix_dictation_word,
             commands::meeting::set_meeting_title,
             commands::meeting::date_format_locale,
             commands::meeting::list_voice_profiles,
             commands::meeting::delete_voice_profile,
+            commands::meeting::list_voices,
+            commands::meeting::meeting_speaker_proposals,
+            commands::meeting::meeting_voice_offer,
+            commands::meeting::voice_offer_done,
+            commands::meeting::name_voice,
+            commands::meeting::person_emails,
+            commands::meeting::learn_voice_sample,
+            commands::meeting::undo_naming,
+            commands::meeting::not_a_speaker,
+            commands::meeting::meeting_speaker_naming,
+            commands::meeting::confirm_meeting_speaker,
+            commands::meeting::reassign_speaker,
+            commands::meeting::reassign_speaker_elsewhere,
+            commands::meeting::undo_speaker_correction,
+            commands::meeting::rename_person,
+            commands::meeting::forget_person_voice,
+            commands::meeting::add_meeting_person,
+            commands::meeting::remove_meeting_person,
+            commands::meeting::meeting_invited,
+            commands::meeting::set_person_emails,
+            commands::meeting::person_mail_opt_out,
+            commands::meeting::set_person_mail_opt_out,
+            commands::meeting::person_tags,
+            commands::meeting::known_tags,
+            commands::meeting::set_person_tags,
+            commands::meeting::answer_domain_tag,
+            commands::meeting::remove_domain_tag,
+            commands::meeting::speaker_clip,
+            commands::meeting::meeting_clip,
+            notes_space::notes_space_open,
+            notes_space::notes_space_set_root,
+            notes_space::notes_space_list,
+            notes_space::notes_space_read,
+            notes_space::notes_space_write,
+            notes_space::notes_space_create_note,
+            notes_space::notes_space_create_folder,
+            notes_space::notes_space_rename,
+            notes_space::notes_space_move,
+            notes_space::notes_space_delete,
+            notes_space::notes_space_search,
+            notes_space::notes_space_resolve_link,
+            notes_space::notes_space_reveal,
+            commands::search::search_passages,
+            commands::search::search_thread,
+            commands::search::search_people,
+            commands::search::search_warm,
+            commands::coach::coach_state,
+            commands::coach::coach_profile,
+            commands::coach::coach_profile_rewrite,
+            commands::coach::coach_default_prompt,
+            commands::coach::summary_default_prompt,
+            commands::coach::coach_open_link,
+            commands::coach::coach_ask,
+            commands::ai_programs::ai_programs,
+            commands::ai_programs::ai_programs_set,
+            commands::ai_programs::ai_programs_reopen_claude,
+            commands::workflows::workflows_view,
+            commands::workflows::workflows_set_hook,
+            commands::workflows::workflows_remove_hook,
+            commands::workflows::workflows_restore_hook,
+            commands::workflows::workflows_set_tasks,
+            commands::workflows::workflows_open_log,
+            commands::workflows::workflows_runs,
+            commands::workflows::workflows_item,
+            commands::workflows::workflows_meeting,
+            commands::workflows::workflows_continue,
+            commands::workflows::workflows_chat,
+            commands::workflows::workflows_install_skill,
+            commands::tasks::tasks_list,
+            commands::tasks::task_set_done,
+            commands::tasks::task_hand_off,
+            commands::tasks::tasks_count,
             commands::audio::get_microphone_mode,
             commands::audio::get_windows_microphone_permission_status,
             commands::audio::open_microphone_privacy_settings,
@@ -971,6 +1317,7 @@ pub fn run(cli_args: CliArgs) {
             notices::get_active_notices,
             notices::dismiss_notice,
             notices::dismiss_overlay_notice,
+            fix::run_fix,
         ])
         .events(collect_events![
             managers::history::HistoryUpdatePayload,
@@ -982,6 +1329,7 @@ pub fn run(cli_args: CliArgs) {
             notices::NoticesChanged,
             commands::meeting::MeetingChanged,
             commands::video::VideoChanged,
+            coach::CoachChanged,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
@@ -998,6 +1346,8 @@ pub fn run(cli_args: CliArgs) {
     // note below), not forward to an already-running app.
     let headless_mode =
         cli_args.transcribe_file.is_some() || cli_args.list_devices || cli_args.list_models;
+    // `--debug` keeps every line in the file, headless too.
+    let headless_quiet = headless_mode && !cli_args.debug;
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
@@ -1021,12 +1371,15 @@ pub fn run(cli_args: CliArgs) {
                 .level_for("n0_dns_resolver", log::LevelFilter::Warn)
                 .level_for("netwatch", log::LevelFilter::Warn)
                 .level_for("hyper_util", log::LevelFilter::Warn)
-                // 5 files of 2 MB: one 500 kB file held only ~1 minute
-                // while a meeting was transcribed (debug lines per chunk),
-                // so the log of a slow meeting start was gone minutes later
-                // (2026-11-23).
+                // The transcription worker's GGML lines (several per chunk)
+                // made up an eighth of the log; warnings stay.
+                .level_for("transcribe_worker", log::LevelFilter::Info)
+                // 20 files of 2 MB. One 500 kB file held only ~1 minute
+                // while a meeting was transcribed (2026-11-23); 5 files of
+                // 2 MB reached back only 8 hours on 7.12.2026, so a
+                // problem from the day before was gone.
                 .max_file_size(2_000_000)
-                .rotation_strategy(RotationStrategy::KeepSome(5))
+                .rotation_strategy(RotationStrategy::KeepSome(20))
                 .clear_targets()
                 .targets([
                     // Console output respects RUST_LOG environment variable. In
@@ -1053,9 +1406,17 @@ pub fn run(cli_args: CliArgs) {
                             file_name: Some("sokki".into()),
                         }
                     })
-                    .filter(|metadata| {
+                    // Headless one-shot runs (`sokki transcribe`) write only
+                    // warnings to the app's log, unless `--debug`: their
+                    // result goes to stdout.
+                    // A script transcribing in 2-minute pieces, three at a
+                    // time, wrote ~70 startup lines per piece there, rotated
+                    // the 2 MB file every 7 minutes and pushed the app's own
+                    // lines out within hours (18.12.2026).
+                    .filter(move |metadata| {
                         let file_level = FILE_LOG_LEVEL.load(Ordering::Relaxed);
                         metadata.level() <= level_filter_from_u8(file_level)
+                            && (!headless_quiet || metadata.level() <= log::Level::Warn)
                     }),
                     // Stream logs to the webview (via the `log://log` event) so the
                     // debug panel's live log viewer can show them in real time. Only
@@ -1089,16 +1450,16 @@ pub fn run(cli_args: CliArgs) {
             } else if args.iter().any(|a| a == "--cancel") {
                 crate::utils::cancel_current_operation(app);
             } else if args.iter().any(|a| a == "--toggle-meeting") {
-                #[cfg(target_os = "macos")]
+                #[cfg(meetings)]
                 meeting::toggle_meeting(app, "the command line (--toggle-meeting)");
             } else if args.iter().any(|a| a == "--start-meeting") {
-                #[cfg(target_os = "macos")]
+                #[cfg(meetings)]
                 if !app.state::<Arc<meeting::MeetingManager>>().is_recording() {
                     log::info!("Meeting start via the command line (--start-meeting)");
                     let _ = meeting::start_meeting(app, None);
                 }
             } else if args.iter().any(|a| a == "--stop-meeting") {
-                #[cfg(target_os = "macos")]
+                #[cfg(meetings)]
                 if app.state::<Arc<meeting::MeetingManager>>().is_recording() {
                     log::info!("Meeting stop via the command line (--stop-meeting)");
                     let _ = meeting::stop_meeting(app);
@@ -1139,13 +1500,15 @@ pub fn run(cli_args: CliArgs) {
             // The test copy only ever runs in test mode: started normally it
             // would show setup and macOS's permission windows on the
             // developer's screen.
-            if app.config().identifier == "org.sokki.test" && !test_mic::active() {
+            if app.config().identifier.starts_with("org.sokki.test") && !test_mic::active() {
                 log::warn!("Sokki Test starts only in test mode (SOKKI_TEST_MIC); quitting");
                 std::process::exit(0);
             }
             if let Some(outcome) = legacy_data::outcome() {
                 log::info!("Data folder: {outcome}");
             }
+            #[cfg(target_os = "macos")]
+            pointer::allow_in_background();
             #[cfg(target_os = "windows")]
             log::info!(
                 "Vulkan layer policy: VK_LOADER_LAYERS_DISABLE={:?}, SOKKI_KEEP_VULKAN_IMPLICIT_LAYERS={}",
@@ -1221,31 +1584,33 @@ pub fn run(cli_args: CliArgs) {
                     .resizable(true)
                     .maximizable(true)
                     .visible(false);
+            // A hidden window that asks for focus still takes the keyboard on
+            // Windows: what the person typed right after Sokki started went
+            // nowhere (KNOWN_ISSUES W8, runner 10.12.2026). Showing it focuses it.
+            #[cfg(target_os = "windows")]
+            {
+                win_builder = win_builder.focused(false);
+            }
 
             if let Some(data_dir) = portable::data_dir() {
                 win_builder = win_builder.data_directory(data_dir.join("webview"));
             }
 
-            // Only used on macOS (to size it) and Windows (to disable WebView2
-            // browser accelerators).
-            #[cfg_attr(
-                not(any(target_os = "macos", target_os = "windows")),
-                allow(unused_variables)
-            )]
             let main_window = win_builder.build()?;
 
-            // macOS draws the title bar inside the inner size; grow the window to fit it.
+            // macOS draws the title bar inside the inner size; grow the minimum to fit it.
+            #[allow(unused_mut)]
+            let mut min = (main_w, utils::MAIN_WINDOW_SIZE.1);
             #[cfg(target_os = "macos")]
             {
                 let bar = utils::measure_title_bar(&main_window);
                 if bar > 0.0 {
-                    let height = utils::MAIN_WINDOW_SIZE.1;
-                    let size = tauri::LogicalSize::new(main_w, height + bar);
-                    let _ = main_window.set_min_size(Some(size));
-                    let _ = main_window.set_size(size);
-                    let _ = main_window.center();
+                    min.1 += bar;
+                    let _ = main_window.set_min_size(Some(tauri::LogicalSize::new(min.0, min.1)));
                 }
             }
+            // The size and place the user left it at, else a roomy default.
+            window_frame::restore(app.handle(), &main_window, min);
 
             // Disable WebView2 browser accelerators (F5, F6, Ctrl+F, F12, ...).
             // A settings window has no use for them, and pressing F6 while
@@ -1301,6 +1666,16 @@ pub fn run(cli_args: CliArgs) {
 
             initialize_core_logic(&app_handle);
 
+            // A "Meeting with screen" that waited for Screen Recording:
+            // macOS reopened Sokki after it was allowed, so start it now.
+            #[cfg(target_os = "macos")]
+            video::resume_pending(&app_handle);
+            // Screen Recording not allowed and never offered: Sokki comes
+            // to the front and asks once, a few seconds after launch
+            // (Robin 2026-12-08).
+            #[cfg(target_os = "macos")]
+            video::check_at_launch(&app_handle);
+
             // Secure Input monitor (macOS): detects stuck secure input that
             // silently blocks keyed shortcuts, warns the user, and activates
             // the Carbon fallback. See secure_input.rs and issue #1578.
@@ -1310,8 +1685,14 @@ pub fn run(cli_args: CliArgs) {
             // a hook left running while the switch goes off freezes all input.
             accessibility::start_watch(&app_handle);
 
+            // Developer mode, "Keep what I write" (off unless switched on).
+            journal::start(&app_handle);
+            // Learns names and terms from it, once a day while the Mac is idle.
+            learn_words::start(&app_handle);
             // Fixes typos as you type; idle until its switch is on.
             autocorrect::start(&app_handle);
+            // Teaches the Mac's spell checker the Wörterbuch; idle until its switch is on.
+            dictionary::start(&app_handle);
 
             // Populate the overlay-enabled cache from initial settings so the
             // audio path (overlay::emit_levels, called ~24 Hz during recording)
@@ -1352,13 +1733,42 @@ pub fn run(cli_args: CliArgs) {
             // anyway. Without a tray icon, the dock is the only way back in.
             // Keep in sync with `apply_startup_activation_policy` (macOS).
             let tray_available = settings.show_tray_icon && !cli_args.no_tray;
-            if should_force_show || !should_hide || !tray_available {
-                show_main_window(&app_handle);
+            // Back after an update, the window comes back only as it was;
+            // without a tray a closed one leaves the Dock icon to open it.
+            use window_frame::Comeback;
+            match window_frame::comeback(&app_handle) {
+                _ if should_force_show => show_main_window(&app_handle),
+                Comeback::Normal => {
+                    if !should_hide || !tray_available {
+                        show_main_window(&app_handle);
+                    }
+                }
+                Comeback::Closed => {
+                    log::info!("Back after an update: the main window was closed and stays closed")
+                }
+                Comeback::Behind => {
+                    log::info!("Back after an update: the main window comes back behind other apps");
+                    show_main_window_behind(&app_handle);
+                }
+                Comeback::Front => {
+                    log::info!("Back after an update: Sokki was in front and comes back there");
+                    show_main_window(&app_handle);
+                }
             }
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(_) if window.label() == "main" => {
+                auto_update::note_window_used();
+            }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+                if window.label() == "main" =>
+            {
+                if let Some(w) = window.app_handle().get_webview_window("main") {
+                    window_frame::changed(&w);
+                }
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _res = window.hide();
@@ -1395,8 +1805,8 @@ pub fn run(cli_args: CliArgs) {
     #[cfg(target_os = "macos")]
     apply_startup_activation_policy(&mut app, headless_mode);
 
-    // `app` is only used by the macOS arm.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    // `app` is only used by the macOS and Windows arms.
+    #[cfg_attr(not(meetings), allow(unused_variables))]
     app.run(|app, event| match &event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
@@ -1418,8 +1828,25 @@ pub fn run(cli_args: CliArgs) {
         // A meeting still recording at quit is finalized, so its audio is
         // kept; processing resumes at the next launch.
         #[cfg(target_os = "macos")]
+        tauri::RunEvent::ExitRequested { code, .. } => quit::note_requested(*code),
+        #[cfg(target_os = "macos")]
         tauri::RunEvent::Exit => {
+            window_frame::note_at_quit(app);
             meeting::finalize_on_exit(app);
+            local_api::stop(app);
+            hooks::flush();
+            // Last: leaves without C++ destructors, which aborted while
+            // background threads still ran C++ code (`quit.rs`, X25).
+            quit::finish(app);
+        }
+        // Windows: the running meeting's FLAC files are closed, so its audio
+        // is kept and processed at the next launch.
+        #[cfg(target_os = "windows")]
+        tauri::RunEvent::Exit => {
+            window_frame::note_at_quit(app);
+            meeting::finalize_on_exit(app);
+            local_api::stop(app);
+            hooks::flush();
         }
         // No transcription teardown on exit: transcribe.cpp runs only in the
         // worker process, which exits by itself as soon as this process's end

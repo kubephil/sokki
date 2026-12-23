@@ -38,6 +38,7 @@ use crate::{format_mmss, MeetingNote, MeetingSummary, Segment, TrackKind, Transc
 
 struct Labels {
     summary: &'static str,
+    tldr: &'static str,
     decisions: &'static str,
     tasks: &'static str,
     transcript: &'static str,
@@ -61,6 +62,7 @@ const OLD_FOOTERS: [&str; 4] = [
 
 const DE: Labels = Labels {
     summary: "Zusammenfassung",
+    tldr: "TL;DR:",
     decisions: "Entscheidungen",
     tasks: "Aufgaben",
     transcript: "Transkript",
@@ -72,12 +74,14 @@ const DE: Labels = Labels {
 
 const EN: Labels = Labels {
     summary: "Summary",
+    tldr: "TL;DR:",
     decisions: "Decisions",
     tasks: "Action items",
     transcript: "Transcript",
     no_summary: "_No summary was created._",
     no_speech: "_No speech detected._",
-    footer: "Summarized by AI. Local, free, open source. Dictation app and meeting notetaker: sokki.org",
+    footer:
+        "Summarized by AI. Local, free, open source. Dictation app and meeting notetaker: sokki.org",
     footer_cloud: "Summarized by AI. Open source. Dictation app and meeting notetaker: sokki.org",
 };
 
@@ -236,6 +240,15 @@ pub fn render_note(note: &MeetingNote, opts: &NoteOptions) -> String {
 
     // Frontmatter.
     out.push_str("---\ntype: meeting\n");
+    if let Some(id) = note
+        .meta
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        out.push_str(&format!("id: {}\n", yaml_scalar(id)));
+    }
     if let Some((date, time)) = date_and_time(&note.meta.started_at) {
         out.push_str(&format!("date: {date}\nstart: {}\n", yaml_scalar(&time)));
     }
@@ -317,12 +330,54 @@ fn has_summary(summary: Option<&MeetingSummary>) -> bool {
 }
 
 /// Whether a line is the note footer, in any language, old ones included.
-pub(crate) fn is_footer(line: &str) -> bool {
+/// The line is a Sokki line (any version, local or cloud).
+/// "## Transkript" / "## Transcript", the heading the transcript starts at.
+pub(crate) fn is_transcript_heading(line: &str) -> bool {
+    let h = line.trim_end();
+    h == format!("## {}", DE.transcript) || h == format!("## {}", EN.transcript)
+}
+
+pub fn is_footer(line: &str) -> bool {
     let t = line.trim();
     OLD_FOOTERS.contains(&t)
         || [DE, EN]
             .iter()
             .any(|l| l.footer == t || l.footer_cloud == t)
+}
+
+/// `md` with its Sokki line saying where the summary was made now
+/// (`opts`). A note without the line keeps none.
+pub fn update_footer(md: &str, opts: &NoteOptions) -> String {
+    md.split_inclusive('\n')
+        .map(|line| {
+            let t = line.trim();
+            let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            match [&DE, &EN]
+                .into_iter()
+                .find(|l| l.footer == t || l.footer_cloud == t)
+            {
+                Some(l) => format!("{}{eol}", footer_line(l, opts)),
+                None => line.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `md` with the Sokki line `previous` had.
+pub fn footer_from(md: &str, previous: &str) -> String {
+    let Some(old) = previous.lines().find(|l| is_footer(l)) else {
+        return md.to_string();
+    };
+    md.split_inclusive('\n')
+        .map(|line| {
+            let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            if is_footer(line) {
+                format!("{old}{eol}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 fn one_line(s: &str) -> String {
@@ -331,8 +386,16 @@ fn one_line(s: &str) -> String {
 
 fn render_summary(out: &mut String, s: &MeetingSummary, l: &Labels) {
     let summary = s.summary.trim();
-    if !summary.is_empty() {
-        out.push_str(&format!("## {}\n\n{}\n\n", l.summary, summary));
+    let tldr = one_line(&s.tldr);
+    if !summary.is_empty() || !tldr.is_empty() {
+        out.push_str(&format!("## {}\n\n", l.summary));
+        // The short version first, as its own paragraph above the points.
+        if !tldr.is_empty() {
+            out.push_str(&format!("**{}** {}\n\n", l.tldr, tldr));
+        }
+        if !summary.is_empty() {
+            out.push_str(&format!("{summary}\n\n"));
+        }
     }
     let decisions: Vec<&str> = s
         .decisions
@@ -368,32 +431,182 @@ fn render_summary(out: &mut String, s: &MeetingSummary, l: &Labels) {
     }
 }
 
-/// `**[mm:ss] Speaker:** text`, consecutive segments of one speaker joined
-/// into one paragraph.
-fn render_transcript(t: &Transcript, l: &Labels) -> String {
-    if t.segments.is_empty() {
-        return format!("{}\n", l.no_speech);
-    }
-    let mut paras: Vec<(f64, &str, String)> = Vec::new();
+/// `summary` rendered as the note `md`'s summary sections, in the language
+/// of its headings, with the three section names of that language. `None`
+/// when `md` has none of them.
+pub(crate) fn render_summary_like(
+    md: &str,
+    summary: &MeetingSummary,
+) -> Option<(String, [&'static str; 3])> {
+    let has = |l: &Labels| {
+        md.lines().any(|line| {
+            let h = line.trim_end();
+            [l.summary, l.decisions, l.tasks]
+                .iter()
+                .any(|x| h == format!("## {x}"))
+        })
+    };
+    let l = [&DE, &EN].into_iter().find(|l| has(*l))?;
+    let mut out = String::new();
+    render_summary(&mut out, summary, l);
+    Some((out, [l.summary, l.decisions, l.tasks]))
+}
+
+/// One paragraph of the note's transcript: consecutive segments of one
+/// speaker, joined. The note and its sidecar (`segments.jsonl`) are both
+/// made from these, so paragraph i of the note is line i of the sidecar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub start_s: f64,
+    pub end_s: f64,
+    /// The track of the turn's first segment.
+    pub track: TrackKind,
+    pub speaker: String,
+    pub text: String,
+}
+
+/// The transcript as the note's paragraphs.
+pub fn turns(t: &Transcript) -> Vec<Turn> {
+    let mut paras: Vec<Turn> = Vec::new();
     for s in &t.segments {
         let text = one_line(&s.text);
         if text.is_empty() {
             continue;
         }
         match paras.last_mut() {
-            Some((_, sp, buf)) if *sp == s.speaker => {
-                buf.push(' ');
-                buf.push_str(&text);
+            Some(p) if p.speaker == s.speaker => {
+                p.text.push(' ');
+                p.text.push_str(&text);
+                p.end_s = p.end_s.max(s.end_s);
             }
-            _ => paras.push((s.start_s, &s.speaker, text)),
+            _ => paras.push(Turn {
+                start_s: s.start_s,
+                end_s: s.end_s,
+                track: s.track,
+                speaker: s.speaker.clone(),
+                text,
+            }),
         }
     }
+    paras
+}
+
+/// The file next to a meeting's audio that gives each paragraph of its
+/// note's transcript what the Markdown can't hold: exact start and end in
+/// ms, the track (mic = this computer's person, system = the call), and a
+/// speaker id that stays when the speaker is renamed. One JSON object per
+/// line, in the note's order; no text (the note stays the truth for it).
+pub const SEGMENTS_FILE: &str = "segments.jsonl";
+
+/// One line of [`SEGMENTS_FILE`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SegmentLine {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub track: TrackKind,
+    /// "s1", "s2", … in order of first appearance of (track, speaker).
+    pub speaker_id: String,
+    /// The speaker's name; a rename changes it here too
+    /// ([`rename_in_segment_lines`]). `speaker_id` stays.
+    pub speaker: String,
+}
+
+/// [`SEGMENTS_FILE`]'s lines for a transcript.
+pub fn segment_lines(t: &Transcript) -> Vec<SegmentLine> {
+    let mut ids: Vec<(TrackKind, String)> = Vec::new();
+    turns(t)
+        .into_iter()
+        .map(|p| {
+            let key = (p.track, p.speaker.clone());
+            let n = match ids.iter().position(|k| *k == key) {
+                Some(i) => i + 1,
+                None => {
+                    ids.push(key);
+                    ids.len()
+                }
+            };
+            SegmentLine {
+                start_ms: (p.start_s.max(0.0) * 1000.0).round() as u64,
+                end_ms: (p.end_s.max(p.start_s).max(0.0) * 1000.0).round() as u64,
+                track: p.track,
+                speaker_id: format!("s{n}"),
+                speaker: p.speaker,
+            }
+        })
+        .collect()
+}
+
+/// Writes [`SEGMENTS_FILE`] into a meeting's folder (atomically).
+pub fn write_segment_lines(dir: &Path, t: &Transcript) -> Result<PathBuf> {
+    let mut text = String::new();
+    for line in segment_lines(t) {
+        text.push_str(&serde_json::to_string(&line)?);
+        text.push('\n');
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(SEGMENTS_FILE);
+    let tmp = dir.join(format!("{SEGMENTS_FILE}.tmp"));
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Renames speaker `from` to `to` in `dir`'s [`SEGMENTS_FILE`], if there is
+/// one. Returns how many lines changed.
+pub fn rename_in_segment_lines(dir: &Path, from: &str, to: &str) -> Result<usize> {
+    let path = dir.join(SEGMENTS_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut changed = 0;
+    for raw in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<SegmentLine>(raw) {
+            Ok(mut line) if line.speaker == from => {
+                line.speaker = to.to_string();
+                changed += 1;
+                out.push_str(&serde_json::to_string(&line)?);
+            }
+            // Lines of others, and lines a newer Sokki wrote, as they are.
+            _ => out.push_str(raw),
+        }
+        out.push('\n');
+    }
+    if changed > 0 {
+        let tmp = dir.join(format!("{SEGMENTS_FILE}.tmp"));
+        std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(changed)
+}
+
+/// The transcript as the app shows a note's ([`split_note`]): one line per
+/// paragraph, "[mm:ss] Speaker: text". Empty without speech.
+pub fn plain_transcript(t: &Transcript) -> String {
+    turns(t)
+        .into_iter()
+        .map(|p| format!("[{}] {}: {}", format_mmss(p.start_s), p.speaker, p.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `**[mm:ss] Speaker:** text`, consecutive segments of one speaker joined
+/// into one paragraph.
+fn render_transcript(t: &Transcript, l: &Labels) -> String {
+    let paras = turns(t);
     if paras.is_empty() {
         return format!("{}\n", l.no_speech);
     }
     paras
         .into_iter()
-        .map(|(t, sp, text)| format!("**[{}] {}:** {}\n", format_mmss(t), sp, text))
+        .map(|p| {
+            format!(
+                "**[{}] {}:** {}\n",
+                format_mmss(p.start_s),
+                p.speaker,
+                p.text
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -409,6 +622,9 @@ fn render_transcript(t: &Transcript, l: &Labels) -> String {
 pub struct NoteParts {
     pub summary: String,
     pub transcript: String,
+    /// The "## Meine Notizen" section without its heading
+    /// ([`crate::own_notes`]), empty without one.
+    pub own_notes: String,
 }
 
 pub fn split_note(md: &str) -> NoteParts {
@@ -425,7 +641,12 @@ pub fn split_note(md: &str) -> NoteParts {
     let mut transcript = Vec::new();
     let mut in_transcript = false;
     let mut footer = None;
-    for line in body.lines() {
+    let all: Vec<&str> = body.lines().collect();
+    let own = crate::own_notes::section_ranges(&all);
+    for (i, line) in all.iter().copied().enumerate() {
+        if own.iter().any(|&(a, b)| i >= a && i < b) {
+            continue;
+        }
         if is_footer(line) {
             footer = Some(line.trim());
             continue;
@@ -465,6 +686,7 @@ pub fn split_note(md: &str) -> NoteParts {
     NoteParts {
         summary,
         transcript: transcript.join("\n"),
+        own_notes: crate::own_notes::section_of(md),
     }
 }
 
@@ -696,6 +918,7 @@ mod tests {
     fn note(summary: Option<MeetingSummary>) -> MeetingNote {
         MeetingNote {
             meta: MeetingMeta {
+                id: None,
                 started_at: "2026-11-17T14:03:00+01:00".into(),
                 duration_s: 34.0 * 60.0 + 10.0,
                 source_app: Some("Zoom".into()),
@@ -713,12 +936,78 @@ mod tests {
     }
 
     #[test]
+    fn the_id_goes_into_the_frontmatter() {
+        let mut n = note(None);
+        assert!(!render_markdown(&n).contains("\nid:"));
+        n.meta.id = Some("meeting-20261117-140251-015".into());
+        let md = render_markdown(&n);
+        assert!(md.starts_with("---\ntype: meeting\nid: meeting-20261117-140251-015\ndate:"));
+    }
+
+    #[test]
+    fn the_sidecar_has_one_line_per_paragraph() {
+        let mut n = note(None);
+        n.transcript.segments[2].track = TrackKind::System;
+        let md = render_markdown(&n);
+        let paragraphs = md.lines().filter(|l| l.starts_with("**[")).count();
+        let lines = segment_lines(&n.transcript);
+        assert_eq!(lines.len(), paragraphs);
+        assert_eq!(lines.len(), 3);
+        // The two first segments of "Ich" are one paragraph, 0.0–4.5 s.
+        assert_eq!((lines[0].start_ms, lines[0].end_ms), (0, 4500));
+        assert_eq!(lines[0].speaker_id, "s1");
+        assert_eq!(lines[1].track, TrackKind::System);
+        assert_eq!(lines[1].speaker_id, "s2");
+        // "Ich" again: the same id.
+        assert_eq!(lines[2].speaker_id, "s1");
+        let dir = tempfile_dir("sidecar");
+        let path = write_segment_lines(&dir, &n.transcript).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let back: Vec<SegmentLine> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(back, lines);
+        assert!(!text.contains("Hallo"), "no transcript text in the sidecar");
+        // A rename reaches the sidecar; the speaker id stays.
+        let who = back[1].speaker.clone();
+        assert_eq!(
+            rename_in_segment_lines(&dir, &who, "Lena Probe").unwrap(),
+            1
+        );
+        let renamed: Vec<SegmentLine> = std::fs::read_to_string(dir.join(SEGMENTS_FILE))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(renamed[1].speaker, "Lena Probe");
+        assert_eq!(renamed[1].speaker_id, "s2");
+        assert_eq!(renamed[0], back[0]);
+        assert_eq!(rename_in_segment_lines(&dir, "Nobody", "X").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "meeting-core-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
     fn without_summary_the_spoken_language_picks_the_headings() {
         assert_eq!(note_language(&note(None)), Language::German);
         let mut n = note(None);
         n.transcript.segments = vec![
             seg(0.0, "Me", "Good morning, can you all hear me?"),
-            seg(3.0, "Speaker 2", "Yes, we can hear you. Let us start with the update."),
+            seg(
+                3.0,
+                "Speaker 2",
+                "Yes, we can hear you. Let us start with the update.",
+            ),
         ];
         assert_eq!(note_language(&n), Language::English);
     }
@@ -790,8 +1079,24 @@ mod tests {
         assert!(md.contains("**[01:05] Ich:** Gut.\n"));
     }
 
+    #[test]
+    fn tldr_comes_first_under_the_summary() {
+        let mut s = german_summary();
+        s.tldr = "Wir fangen klein an und prüfen im März.".into();
+        let md = render_markdown(&note(Some(s)));
+        assert!(
+            md.contains(
+                "## Zusammenfassung\n\n**TL;DR:** Wir fangen klein an und prüfen im März.\n\n- "
+            ) || md.contains(
+                "## Zusammenfassung\n\n**TL;DR:** Wir fangen klein an und prüfen im März.\n\nWir"
+            ),
+            "{md}"
+        );
+    }
+
     fn german_summary() -> MeetingSummary {
         MeetingSummary {
+            tldr: String::new(),
             title: "Größe der Kampagne".into(),
             summary: "Wir haben über die Größe gesprochen.".into(),
             decisions: vec!["Wir fangen klein an.".into()],
@@ -859,6 +1164,7 @@ mod tests {
     #[test]
     fn empty_sections_are_omitted() {
         let md = render_markdown(&note(Some(MeetingSummary {
+            tldr: String::new(),
             title: "Kurzer Abgleich".into(),
             summary: "- Wir haben kurz über die Größe gesprochen.".into(),
             decisions: vec![],
@@ -872,6 +1178,7 @@ mod tests {
     #[test]
     fn english_summary_gets_english_headings() {
         let md = render_markdown(&note(Some(MeetingSummary {
+            tldr: String::new(),
             title: "Onboarding review".into(),
             summary: "- The team finished the new onboarding flow and the results look good."
                 .into(),
@@ -928,7 +1235,9 @@ mod tests {
         // The very last line.
         assert!(md.ends_with(&format!("\n\n{line}\n")));
         let p = split_note(&md);
-        assert!(p.summary.ends_with(&format!("We move the launch.\n\n{line}")));
+        assert!(p
+            .summary
+            .ends_with(&format!("We move the launch.\n\n{line}")));
         assert!(!p.transcript.contains("sokki.org"));
 
         // A cloud model made the summary: not "local, free".
@@ -939,8 +1248,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(md.ends_with("\n\nSummarized by AI. Open source. Dictation app and meeting notetaker: sokki.org\n"));
-        assert!(split_note(&md).summary.ends_with("meeting notetaker: sokki.org"));
+        assert!(md.ends_with(
+            "\n\nSummarized by AI. Open source. Dictation app and meeting notetaker: sokki.org\n"
+        ));
+        assert!(split_note(&md)
+            .summary
+            .ends_with("meeting notetaker: sokki.org"));
 
         // Off: no footer anywhere.
         let md = render_note(
@@ -960,10 +1273,7 @@ mod tests {
 
     #[test]
     fn the_line_for_mails_is_the_notes_line() {
-        let md = render_note(
-            &note(Some(german_summary())),
-            &NoteOptions::default(),
-        );
+        let md = render_note(&note(Some(german_summary())), &NoteOptions::default());
         assert!(md.ends_with(&format!("\n{}\n", sokki_line(Language::German, false))));
         assert!(sokki_line(Language::English, true).starts_with("Summarized by AI. "));
     }
@@ -972,7 +1282,10 @@ mod tests {
     fn old_footers_still_split_off() {
         let md = "---\ntype: meeting\n---\n\n# T\n\n## Summary\n\nDone.\n\n## Transcript\n\n**[00:01] Ich:** Hi.\n\nTranscribed on my Mac with sokki.org\n";
         let p = split_note(md);
-        assert_eq!(p.summary, "## Summary\n\nDone.\n\nTranscribed on my Mac with sokki.org");
+        assert_eq!(
+            p.summary,
+            "## Summary\n\nDone.\n\nTranscribed on my Mac with sokki.org"
+        );
         assert_eq!(p.transcript, "[00:01] Ich: Hi.");
     }
 }
@@ -1019,6 +1332,75 @@ pub fn rename_speaker_in_markdown(md: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// Takes speaker `who` out of a note: their transcript lines and their
+/// entry in the participants. The summary stays as written (rewriting it
+/// would send the notes again). For a "speaker" that is no person: the
+/// echo of the call from the Mac's speakers, or noise (Robin, 30 Nov 2026).
+pub fn drop_speaker_in_markdown(md: &str, who: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_frontmatter = false;
+    let mut skip_blank = false;
+    let header = |l: &str| {
+        l.starts_with("**[")
+            && l.split_once("] ")
+                .is_some_and(|(_, rest)| rest.starts_with(&format!("{who}:**")))
+    };
+    for (i, line) in md.split_inclusive('\n').enumerate() {
+        let bare = line.trim_end_matches('\n');
+        if i == 0 && bare == "---" {
+            in_frontmatter = true;
+            out.push_str(line);
+            continue;
+        }
+        if in_frontmatter {
+            if bare == "---" {
+                in_frontmatter = false;
+            } else if bare.trim_start() == format!("- {who}") {
+                continue;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if header(bare) {
+            skip_blank = true;
+            continue;
+        }
+        if skip_blank && bare.trim().is_empty() {
+            skip_blank = false;
+            continue;
+        }
+        skip_blank = false;
+        out.push_str(line);
+    }
+    out
+}
+
+/// Takes speaker `who`'s lines out of `dir`'s [`SEGMENTS_FILE`], if there
+/// is one. Returns how many lines went.
+pub fn drop_in_segment_lines(dir: &Path, who: &str) -> Result<usize> {
+    let path = dir.join(SEGMENTS_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for raw in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<SegmentLine>(raw) {
+            Ok(line) if line.speaker == who => dropped += 1,
+            _ => {
+                out.push_str(raw);
+                out.push('\n');
+            }
+        }
+    }
+    if dropped > 0 {
+        let tmp = dir.join(format!("{SEGMENTS_FILE}.tmp"));
+        std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(dropped)
+}
+
 /// "Speaker 2", "Speaker 13", …
 fn is_generic_label(s: &str) -> bool {
     s.strip_prefix("Speaker ")
@@ -1045,9 +1427,195 @@ fn replace_whole(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// A participants entry's name, without YAML quotes.
+fn participant_name(item: &str) -> String {
+    let v = item.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        v[1..v.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        v[1..v.len() - 1].replace("''", "'")
+    } else {
+        v.to_string()
+    }
+}
+
+/// Rewrites the frontmatter `participants:` list with `f` (names, unquoted).
+/// Leaves notes without YAML frontmatter unchanged.
+fn edit_participants(md: &str, f: impl FnOnce(&mut Vec<String>)) -> String {
+    let Some(rest) = md.strip_prefix("---\n") else {
+        return md.to_string();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return md.to_string();
+    };
+    let (fm, after) = (&rest[..end], &rest[end..]);
+    let mut names: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut at: Option<usize> = None;
+    let mut in_list = false;
+    for l in fm.lines() {
+        if in_list {
+            if let Some(item) = l.trim_start().strip_prefix("- ") {
+                if l.starts_with(' ') || l.starts_with('-') {
+                    names.push(participant_name(item));
+                    continue;
+                }
+            }
+            in_list = false;
+        }
+        if let Some(v) = l.strip_prefix("participants:") {
+            at = Some(lines.len());
+            let v = v.trim();
+            if let Some(inline) = v.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+                names.extend(
+                    inline
+                        .split(',')
+                        .map(participant_name)
+                        .filter(|n| !n.is_empty()),
+                );
+            } else {
+                in_list = true;
+            }
+            lines.push(String::new());
+            continue;
+        }
+        lines.push(l.to_string());
+    }
+    f(&mut names);
+    let block = if names.is_empty() {
+        "participants: []".to_string()
+    } else {
+        let mut b = "participants:".to_string();
+        for n in &names {
+            b.push_str(&format!("\n  - {}", yaml_scalar(n)));
+        }
+        b
+    };
+    match at {
+        Some(i) => lines[i] = block,
+        None => lines.push(block),
+    }
+    format!("---\n{}{}", lines.join("\n"), after)
+}
+
+/// Adds `name` to a meeting note's participants, at the end, unless it is
+/// there already: someone who was in the meeting but said nothing (Robin,
+/// 4 Dec 2026). The transcript and summary stay as they are.
+pub fn add_participant_in_markdown(md: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return md.to_string();
+    }
+    edit_participants(md, |names| {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    })
+}
+
+/// Takes `name` out of a meeting note's participants only (not the
+/// transcript): for someone added by hand who wasn't there after all.
+pub fn remove_participant_in_markdown(md: &str, name: &str) -> String {
+    let name = name.trim();
+    edit_participants(md, |names| names.retain(|n| n != name))
+}
+
+/// Updates the frontmatter `tags:` line of a meeting note, always keeping
+/// `meeting` first and appending any unique, normalized participant tags.
+/// Leaves notes without YAML frontmatter unchanged.
+pub fn set_frontmatter_tags(md: &str, tags: &[String]) -> String {
+    let Some(rest) = md.strip_prefix("---\n") else {
+        return md.to_string();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return md.to_string();
+    };
+    let fm = &rest[..end];
+    let after = &rest[end..];
+    let mut all = vec!["meeting".to_string()];
+    for t in crate::tags::normalize_tags(tags) {
+        if !all.contains(&t) {
+            all.push(t);
+        }
+    }
+    let line = format!(
+        "tags: [{}]",
+        all.iter()
+            .map(|t| yaml_scalar(t))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    let mut skip_list = false;
+    for l in fm.lines() {
+        if skip_list {
+            if l.starts_with("  - ") || l.starts_with("- ") {
+                continue;
+            }
+            skip_list = false;
+        }
+        if l.starts_with("tags:") {
+            out_lines.push(line.clone());
+            replaced = true;
+            if l.trim() == "tags:" {
+                skip_list = true;
+            }
+        } else {
+            out_lines.push(l.to_string());
+        }
+    }
+    if !replaced {
+        out_lines.push(line);
+    }
+    format!("---\n{}{}", out_lines.join("\n"), after)
+}
+
 #[cfg(test)]
 mod rename_tests {
     use super::rename_speaker_in_markdown as rename;
+
+    #[test]
+    fn a_silent_participant_is_added_and_removed_in_the_frontmatter_only() {
+        let md = "---\ntype: meeting\nparticipants:\n  - Ich\n  - \"Lea Brandt\"\nsource_app: Zoom\ntags: [meeting]\n---\n\n# Sync\n\n## Transkript\n\n**[00:00] Ich:** Hallo.\n";
+        let added = crate::note::add_participant_in_markdown(md, "Mia Sand");
+        assert!(added
+            .contains("participants:\n  - Ich\n  - Lea Brandt\n  - Mia Sand\nsource_app: Zoom\n"));
+        assert!(added.ends_with("# Sync\n\n## Transkript\n\n**[00:00] Ich:** Hallo.\n"));
+        // Twice is once.
+        assert_eq!(
+            crate::note::add_participant_in_markdown(&added, "Mia Sand"),
+            added
+        );
+        let removed = crate::note::remove_participant_in_markdown(&added, "Mia Sand");
+        assert!(removed.contains("participants:\n  - Ich\n  - Lea Brandt\nsource_app"));
+        // An empty list stays valid YAML; a note without frontmatter stays.
+        let empty = "---\ntype: meeting\nparticipants: []\ntags: [meeting]\n---\n\n# X\n";
+        let one = crate::note::add_participant_in_markdown(empty, "Mia Sand");
+        assert!(one.contains("participants:\n  - Mia Sand\ntags: [meeting]\n---"));
+        assert_eq!(
+            crate::note::remove_participant_in_markdown(&one, "Mia Sand"),
+            empty
+        );
+        assert_eq!(
+            crate::note::add_participant_in_markdown("# X\n", "Mia"),
+            "# X\n"
+        );
+    }
+
+    #[test]
+    fn frontmatter_tags_keeps_meeting_first_and_updates_in_place() {
+        let md = "---\ntype: meeting\ndate: 2026-12-02\ntags: [meeting]\n---\n\n# Sync\n";
+        let updated = crate::note::set_frontmatter_tags(
+            md,
+            &["external".into(), "customer".into(), "meeting".into()],
+        );
+        assert!(updated.contains("tags: [meeting, external, customer]\n---"));
+        let cleared = crate::note::set_frontmatter_tags(&updated, &[]);
+        assert!(cleared.contains("tags: [meeting]\n---"));
+    }
 
     #[test]
     fn split_note_gives_summary_and_plain_transcript() {
@@ -1063,6 +1631,41 @@ mod rename_tests {
         );
     }
 
+    /// A processing meeting's page shows the transcript before the note is
+    /// written (`meeting/early.rs`); it reads exactly as the note's will.
+    #[test]
+    fn the_early_transcript_reads_as_the_note_will() {
+        let seg = |s: f64, who: &str, text: &str| crate::Segment {
+            start_s: s,
+            end_s: s + 1.0,
+            track: crate::TrackKind::System,
+            speaker: who.into(),
+            text: text.into(),
+        };
+        let t = crate::Transcript {
+            segments: vec![
+                seg(0.0, "Speaker 1", "Hallo."),
+                seg(1.0, "Speaker 1", "Wie geht's?"),
+                seg(3.0, "Speaker 2", "Gut."),
+            ],
+        };
+        let note = crate::MeetingNote {
+            meta: crate::MeetingMeta {
+                id: None,
+                started_at: "2026-12-15T10:00:00+01:00".into(),
+                duration_s: 4.0,
+                source_app: None,
+            },
+            transcript: t.clone(),
+            summary: None,
+        };
+        let md = crate::note::render_note(&note, &Default::default());
+        assert_eq!(
+            crate::note::plain_transcript(&t),
+            crate::note::split_note(&md).transcript
+        );
+    }
+
     const NOTE: &str = "---\ntype: meeting\nparticipants:\n  - Ich\n  - Speaker 2\n  - Speaker 21\n---\n\n# T\n\n## Zusammenfassung\n\n- Speaker 2 stellt die Zahlen vor. Ich frage nach.\n\n## Aufgaben\n\n- [ ] **Speaker 2**: Bericht\n- [ ] **Ich**: Mail\n\n## Transkript\n\n**[00:00] Ich:** Hallo.\n\n**[00:03] Speaker 2:** Hi.\n\n**[00:05] Speaker 21:** Moin.\n";
 
     #[test]
@@ -1074,6 +1677,17 @@ mod rename_tests {
         assert!(out.contains("**[00:03] Anna:**"));
         assert!(out.contains("Speaker 21"));
         assert!(!out.contains("Speaker 2:") && !out.contains("- Speaker 2\n"));
+    }
+
+    #[test]
+    fn a_speaker_that_is_no_person_leaves_the_transcript() {
+        let out = super::drop_speaker_in_markdown(NOTE, "Speaker 2");
+        assert!(!out.contains("**[00:03] Speaker 2:**"));
+        assert!(!out.contains("  - Speaker 2\n"));
+        // Everyone else stays, the summary as written.
+        assert!(out.contains("  - Speaker 21\n"));
+        assert!(out.contains("**[00:00] Ich:** Hallo.\n\n**[00:05] Speaker 21:** Moin.\n"));
+        assert!(out.contains("- Speaker 2 stellt"));
     }
 
     #[test]

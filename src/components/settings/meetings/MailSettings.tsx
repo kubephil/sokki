@@ -3,10 +3,12 @@ import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import {
   commands,
+  events,
   type GmailStatus,
   type MailSetup,
   type MeetingSettings,
 } from "@/bindings";
+import { FixButton } from "@/lib/fix";
 import { useSettings } from "../../../hooks/useSettings";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import { SettingContainer } from "../../ui/SettingContainer";
@@ -14,13 +16,14 @@ import { ToggleSwitch } from "../../ui/ToggleSwitch";
 import { Input } from "../../ui/Input";
 import { Button } from "../../ui/Button";
 import { ErrorBoundary } from "../../ErrorBoundary";
+import { useOsType } from "@/hooks/useOsType";
 
 /**
  * Gmail as the sender. One button; Google's required notice shows only
  * after it is clicked, right before Google's page opens (card
  * privacy-google), so the settings page itself stays one line.
  */
-const GmailRow: React.FC = () => {
+const GmailRow: React.FC<{ onChange: () => void }> = ({ onChange }) => {
   const { t } = useTranslation();
   const { refreshSettings } = useSettings();
   const [status, setStatus] = useState<GmailStatus | null>(null);
@@ -48,6 +51,7 @@ const GmailRow: React.FC = () => {
     if (r?.status === "error") setError(r.error);
     await refreshSettings();
     void load();
+    onChange();
   };
   const disconnect = async () => {
     setBusy(true);
@@ -56,6 +60,7 @@ const GmailRow: React.FC = () => {
     if (r?.status === "error") setError(r.error);
     await refreshSettings();
     void load();
+    onChange();
   };
 
   return (
@@ -122,6 +127,7 @@ const MailSettingsBox: React.FC<{
   save: (patch: Partial<MeetingSettings>) => Promise<void>;
 }> = ({ meetingSettings, save }) => {
   const { t } = useTranslation();
+  const windows = useOsType() === "windows";
   const on = meetingSettings.mail_notes_auto;
   const [setup, setSetup] = useState<MailSetup | null>(null);
   const [objections, setObjections] = useState<string[]>([]);
@@ -148,10 +154,15 @@ const MailSettingsBox: React.FC<{
   };
   useEffect(() => {
     void loadObjections();
+    const unlisten = events.meetingChanged.listen(() => void loadObjections());
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
   }, []);
 
   const toggle = async (v: boolean) => {
-    await save({ mail_notes_auto: v });
+    // Set by the person: a later default never changes it again.
+    await save({ mail_notes_auto: v, mail_notes_auto_set: true });
     // Turning it on is the moment to ask for the calendar and for Mail.
     if (v) void check();
     else setSetup(null);
@@ -171,22 +182,50 @@ const MailSettingsBox: React.FC<{
   const problem = !setup
     ? null
     : setup.calendar !== "allowed"
-      ? t("meetings.mail.noCalendar")
+      ? windows
+        ? t("meetings.mail.noCalendarWindows")
+        : t("meetings.mail.noCalendar")
       : setup.error;
 
   return (
     <SettingsGroup title={t("meetings.mail.title")}>
-      <GmailRow />
+      {/* The sender changed: an Apple Mail problem may no longer apply. */}
+      <GmailRow onChange={() => (on ? void check() : undefined)} />
       <ToggleSwitch
         checked={on}
         onChange={(v) => void toggle(v)}
         label={t("meetings.mail.auto")}
-        description=""
+        description={t("meetings.mail.autoHint")}
+        descriptionMode="inline"
         grouped
       />
       {on && problem && (
-        <p className="px-4 pb-3 text-[12.5px] text-error">{problem}</p>
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 pb-3 text-[12.5px] text-error">
+          {problem}
+          {/* The exact pane, one click (docs/design/fix-in-place.md). */}
+          {setup?.calendar !== "allowed" && !windows && (
+            <FixButton fix={{ kind: "system_settings", pane: "calendars" }} />
+          )}
+        </p>
       )}
+      {on && (
+        <ToggleSwitch
+          checked={meetingSettings.mail_notes_in_person ?? false}
+          onChange={(v) => void save({ mail_notes_in_person: v })}
+          label={t("meetings.mail.autoInPerson")}
+          description={t("meetings.mail.autoInPersonHint")}
+          descriptionMode="inline"
+          grouped
+        />
+      )}
+      <ToggleSwitch
+        checked={meetingSettings.mail_transcript ?? true}
+        onChange={(v) => void save({ mail_transcript: v })}
+        label={t("meetings.mail.transcript")}
+        description={t("meetings.mail.transcriptHint")}
+        descriptionMode="inline"
+        grouped
+      />
       <SettingContainer
         title={t("meetings.mail.objections")}
         description=""

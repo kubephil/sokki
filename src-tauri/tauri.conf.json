@@ -32,7 +32,9 @@
       "../mobile/keyboard/src/main/assets/sokki/words.bin",
       "../mobile/keyboard/src/main/assets/sokki/bigrams.bin",
       "../crates/sokki-typos/data/lexicon-de.txt",
-      "../crates/sokki-typos/data/lexicon-en.txt"
+      "../crates/sokki-typos/data/lexicon-en.txt",
+      "../crates/sokki-typos/data/english-only.txt",
+      "../crates/sokki-typos/data/extra-de.txt"
     ],
     "license": "MIT",
     "icon": [
@@ -91,6 +93,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwNEMyNkM5N0IwRTY1RjkKUldUNVpRNTd5U1pNNExqV2pFYXNyZXc5elU3d1VLd05XUC9VT1JJck8rT0J0Z3JJNmR4Myt3eXoK",
       "endpoints": [
+        "https://sokki.org/update/latest.json",
         "https://github.com/feynnon/sokki/releases/latest/download/latest.json"
       ]
     }

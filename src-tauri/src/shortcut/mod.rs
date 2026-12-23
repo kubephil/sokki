@@ -34,8 +34,9 @@ use crate::tray;
 /// Initialize shortcuts using the configured implementation. Returns false
 /// when they have to wait for Accessibility (the keyboard hook needs it).
 pub fn init_shortcuts(app: &AppHandle) -> bool {
-    // Test mode is driven from outside; no keyboard hook, no shortcuts.
-    if crate::test_mic::active() {
+    // Test mode is driven from outside; no keyboard hook, no shortcuts. Except the Windows
+    // runner's autocorrect test, whose hook counts the keys it types.
+    if crate::test_mic::active() && !crate::autocorrect::test_on() {
         log::info!("Test mode: no keyboard shortcuts");
         return true;
     }
@@ -324,7 +325,7 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
         if id == "cancel" {
             continue;
         }
-        if id == "transcribe_with_post_process" && !settings.post_process_enabled {
+        if id == "transcribe_with_post_process" && !settings.post_process_key_on() {
             continue;
         }
         if let Err(e) = register_shortcut(app, binding.clone()) {
@@ -521,7 +522,7 @@ fn register_all_shortcuts_for_implementation(
         }
 
         // Skip post-processing shortcut when the feature is disabled
-        if id == "transcribe_with_post_process" && !current_settings.post_process_enabled {
+        if id == "transcribe_with_post_process" && !current_settings.post_process_key_on() {
             continue;
         }
 
@@ -1131,7 +1132,8 @@ pub fn change_post_process_enabled_setting(app: AppHandle, enabled: bool) -> Res
         .get("transcribe_with_post_process")
         .cloned()
     {
-        if enabled {
+        // Writing mode (beta) keeps the key when Post Process goes off.
+        if settings.post_process_key_on() {
             let _ = register_shortcut(&app, binding);
         } else {
             let _ = unregister_shortcut(&app, binding);

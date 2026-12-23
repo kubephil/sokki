@@ -3,11 +3,19 @@
 //! itself and calls these functions over JNI: start, push audio, stop, and
 //! poll for text.
 //!
-//! One pass, as the Mac does it: the audio goes into the streaming model
-//! (Nemotron Streaming) as it arrives, 200 ms at a time. The model keeps its
-//! context and adds words about every half second; words it has moved past
-//! never change, so the keyboard types them for good right away. At the stop
-//! only the last half second is left.
+//! Through the Mac first, when it's reachable: the keyboard keeps a link to the
+//! paired Mac open (`sokki-link`, opened when the keyboard opens) and
+//! dictates through it. The Mac reads the audio with its Parakeet on the GPU:
+//! live text every 0.5 s ("\0live:", may still change), the whole dictation
+//! read once at the stop. Faster and more accurate than the phone (13 test
+//! clips: first words 0.66 s vs 1.8 s, 19 vs 29 word errors;
+//! `docs/research/phone-dictation-latency-2026-11.md`). When the Mac stops
+//! answering (2.5 s without text, or an error), the phone takes over with
+//! the audio so far; nothing is lost.
+//!
+//! On the phone (no Mac): Parakeet in pieces (`pieces.rs`): the growing
+//! piece is read every half second and stays underlined; a piece that ended
+//! at a pause is read whole and typed for good ("\0parts:"). Numbers there.
 //!
 //! Before (two passes on Parakeet Ultra, 1–1.5 s snippets read without
 //! context plus 6–15 s pieces read again at pauses), measured on Robin's
@@ -24,9 +32,10 @@ use std::time::Instant;
 use jni::objects::{JClass, JShortArray, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
-use transcribe_cpp::{ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions};
+use transcribe_cpp::Session;
 
-use crate::dictation::{engine_at, threads};
+use crate::dictation::{engine_at, threads, warm};
+use crate::pieces::Live;
 
 /// What `poll` returns once the final text is out, or for an error.
 const DONE: &str = "\u{0}done";
@@ -35,13 +44,18 @@ const ERROR: &str = "\u{0}error:";
 const TEXT: &str = "\u{0}text:";
 /// "\0final:<text>": the whole dictation, final.
 const FINAL: &str = "\u{0}final:";
+/// "\0live:<text>": everything heard so far, through the Mac; any of it
+/// may still change until the final text.
+const LIVE: &str = "\u{0}live:";
+/// "\0parts:<kept>\u{1}<growing>": on the phone, the text of the pieces
+/// that ended (typed for good) and the growing piece's latest reading.
+const PARTS: &str = "\u{0}parts:";
+/// "\0draft:<text>": through the Mac with the cleanup on, the whole
+/// dictation at the stop, ready to send (typed for good); "\0final:" then
+/// brings the cleaned text, swapped in where it changed.
+const DRAFT: &str = "\u{0}draft:";
 
 const RATE: usize = 16_000;
-/// How far the model listens ahead before it writes a word, in 80 ms
-/// frames: 6 adds words every ~0.56 s, as accurate as 13 (~1.1 s) on our
-/// clips and 0.5 s sooner; 0 was less accurate (asr-bench `--stream`).
-const LOOKAHEAD: i32 = 6;
-
 enum Msg {
     Audio(Vec<f32>),
     End,
@@ -87,25 +101,6 @@ fn log(msg: &str) {
 #[cfg(not(target_os = "android"))]
 fn log(msg: &str) {
     eprintln!("SokkiVoice: {msg}");
-}
-
-fn stream_options() -> StreamOptions {
-    StreamOptions {
-        family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
-            att_context_right: Some(LOOKAHEAD),
-        })),
-        ..Default::default()
-    }
-}
-
-/// Runs half a second of silence through a stream: touches the model and
-/// the session's buffers, so the next dictation finds them in memory.
-fn warm(session: &mut Session) {
-    let Ok(mut st) = session.stream(&RunOptions::default(), &stream_options()) else {
-        return;
-    };
-    let _ = st.feed(&vec![0.0f32; RATE / 2]);
-    let _ = st.finalize();
 }
 
 /// Asks the kernel to read the model file back into memory in the
@@ -167,6 +162,7 @@ pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeWarmUp(
     let Ok(path) = env.get_string(&model_path).map(String::from) else {
         return;
     };
+    mac::up(&path);
     let loaded = SESSION.lock().unwrap().clone();
     match loaded {
         Some(s) => {
@@ -186,9 +182,10 @@ pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeWarmUp(
     }
 }
 
-/// The stream of one dictation: feeds the audio as it comes and hands the
-/// keyboard the text whenever it grows.
+/// One dictation on the phone: reads the audio in pieces as it comes
+/// (`pieces.rs`) and hands the keyboard the text whenever it changes.
 fn transcribe(mine: usize, path: &str, rx: Receiver<Msg>, started: Instant) {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let s = match session(path) {
         Ok(s) => s,
         Err(e) => {
@@ -198,67 +195,62 @@ fn transcribe(mine: usize, path: &str, rx: Receiver<Msg>, started: Instant) {
         }
     };
     let mut guard = s.lock().unwrap();
-    let mut st = match guard.stream(&RunOptions::default(), &stream_options()) {
-        Ok(st) => st,
-        Err(e) => {
-            log(&format!("stream failed: {e}"));
-            send(mine, format!("{ERROR}{e}"));
-            return;
+    let mut live = Live::default();
+    let (mut shown, mut first, mut slowest, mut reads) = (String::new(), None, 0u128, 0usize);
+    let stopped = 'listening: loop {
+        // Everything that has come in, then one read if one is due.
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Audio(a)) => live.push(&a),
+                Ok(Msg::End) | Err(TryRecvError::Disconnected) => break 'listening Instant::now(),
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        let t = Instant::now();
+        match live.step(&mut guard) {
+            Some(update) => {
+                reads += 1;
+                slowest = slowest.max(t.elapsed().as_millis());
+                let text = update.text();
+                if text == shown {
+                    continue;
+                }
+                if first.is_none() && !text.is_empty() {
+                    first = Some(());
+                    log(&format!(
+                        "first words {} ms after start ({:.1} s heard)",
+                        started.elapsed().as_millis(),
+                        live.heard as f64 / RATE as f64
+                    ));
+                }
+                log(&format!(
+                    "text {} chars at {} ms, {:.2} s heard, read {} ms",
+                    text.chars().count(),
+                    started.elapsed().as_millis(),
+                    live.heard as f64 / RATE as f64,
+                    t.elapsed().as_millis()
+                ));
+                send(
+                    mine,
+                    format!("{PARTS}{}\u{1}{}", update.committed, update.live),
+                );
+                shown = text;
+            }
+            None => match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(Msg::Audio(a)) => live.push(&a),
+                Ok(Msg::End) | Err(RecvTimeoutError::Disconnected) => break Instant::now(),
+                Err(RecvTimeoutError::Timeout) => {}
+            },
         }
     };
-    let (mut shown, mut heard, mut slowest, mut first) = (String::new(), 0usize, 0u128, None);
-    let mut stopped = None;
-    // Block by block (200 ms each, as the keyboard sends them), also when a
-    // backlog waits (audio recorded while the model loaded): one big feed is
-    // much slower than small ones (2 s at once: 3.9 s; asr-bench
-    // VB_BLOCK_MS), so it would only fall further behind.
-    for msg in rx.iter() {
-        let audio = match msg {
-            Msg::Audio(a) => a,
-            Msg::End => {
-                stopped = Some(Instant::now());
-                break;
-            }
-        };
-        heard += audio.len();
-        let t = Instant::now();
-        if let Err(e) = st.feed(&audio) {
-            log(&format!("feed failed: {e}"));
-            send(mine, format!("{ERROR}{e}"));
-            return;
-        }
-        slowest = slowest.max(t.elapsed().as_millis());
-        let text = st.text().display().trim().to_string();
-        if text != shown {
-            if first.is_none() {
-                first = Some(started.elapsed().as_millis());
-                log(&format!(
-                    "first words {} ms after start ({:.1} s heard)",
-                    started.elapsed().as_millis(),
-                    heard as f64 / RATE as f64
-                ));
-            }
-            log(&format!(
-                "text {} chars at {} ms, {:.2} s heard, feed {} ms",
-                text.chars().count(),
-                started.elapsed().as_millis(),
-                heard as f64 / RATE as f64,
-                t.elapsed().as_millis()
-            ));
-            send(mine, format!("{TEXT}{text}"));
-            shown = text;
-        }
-    }
     let t = Instant::now();
-    if let Err(e) = st.finalize() {
-        log(&format!("finalize failed: {e}"));
-    }
-    let text = st.text().display().trim().to_string();
+    let heard = live.heard;
+    let text = live.finish(&mut guard);
     send(mine, format!("{FINAL}{text}"));
     send(mine, DONE.to_string());
     log(&format!(
-        "done {} ms after stop (finalize {} ms): {:.1} s heard, {} chars, slowest feed {slowest} ms",
-        stopped.map_or(0, |s| s.elapsed().as_millis()),
+        "done {} ms after stop (last piece {} ms): {:.1} s heard, {} chars, {reads} reads, slowest {slowest} ms",
+        stopped.elapsed().as_millis(),
         t.elapsed().as_millis(),
         heard as f64 / RATE as f64,
         text.chars().count()
@@ -289,7 +281,443 @@ pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeStart(
         let _ = old.send(Msg::End);
     }
     let started = Instant::now();
-    std::thread::spawn(move || transcribe(mine, &path, rx, started));
+    match mac::current() {
+        Some(link) => {
+            std::thread::spawn(move || mac::dictate(mine, path, rx, started, link));
+        }
+        None => {
+            mac::up(&path);
+            std::thread::spawn(move || transcribe(mine, &path, rx, started));
+        }
+    }
+}
+
+/// The keyboard opened: open the link to the paired Mac in the background,
+/// if it isn't open, so the next dictation can go through the Mac.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeLinkUp(
+    mut env: JNIEnv,
+    _class: JClass,
+    model_path: JString,
+) {
+    if let Ok(path) = env.get_string(&model_path).map(String::from) {
+        mac::up(&path);
+    }
+}
+
+/// The keyboard's words it left as typed (`items`: JSON `[{word, context}]`)
+/// go to the Mac's word judge; the answer is every rule the Mac has, as JSON
+/// `{words, fixes}` (`sokki_link::WordRules`), or null when the link isn't
+/// open or the Mac can't take them. Blocks for at most 10 s: call it off the
+/// keyboard's main thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeWords(
+    mut env: JNIEnv,
+    _class: JClass,
+    items: JString,
+) -> jstring {
+    let Ok(items) = env.get_string(&items).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    match mac::words(&items) {
+        Some(answer) => to_jstring(&mut env, &answer),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The phone takes over a dictation the Mac didn't finish: the audio so far,
+/// then the rest as it comes.
+fn take_over(
+    mine: usize,
+    path: String,
+    kept: Vec<Vec<f32>>,
+    rest: Option<Receiver<Msg>>,
+    started: Instant,
+) {
+    let (tx, rx) = channel::<Msg>();
+    for a in kept {
+        let _ = tx.send(Msg::Audio(a));
+    }
+    let worker = std::thread::spawn(move || transcribe(mine, &path, rx, started));
+    match rest {
+        Some(rest) => {
+            for m in rest.iter() {
+                let end = matches!(m, Msg::End);
+                let _ = tx.send(m);
+                if end {
+                    break;
+                }
+            }
+        }
+        None => {
+            let _ = tx.send(Msg::End);
+        }
+    }
+    let _ = worker.join();
+}
+
+/// Dictation through the paired Mac.
+mod mac {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use sokki_link::iroh::endpoint::Connection;
+    use sokki_link::iroh::{Endpoint, EndpointId};
+
+    /// The Mac didn't answer this long while audio was flowing: the phone
+    /// takes over. The Mac sends text every 0.5 s.
+    const SILENT: Duration = Duration::from_millis(2_500);
+    /// After a refusal (not paired, an old Sokki), don't ask again so soon.
+    const REFUSED_PAUSE: Duration = Duration::from_secs(600);
+
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
+    static LINK: Mutex<Option<Connection>> = Mutex::new(None);
+    static CONNECTING: AtomicBool = AtomicBool::new(false);
+    static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+
+    fn rt() -> &'static tokio::runtime::Runtime {
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime")
+        })
+    }
+
+    /// The app's data folder (where `link.rs` keeps the pairing), from the
+    /// model's path `<data>/models/<file>`.
+    fn data_dir(model_path: &str) -> Option<std::path::PathBuf> {
+        Path::new(model_path)
+            .parent()?
+            .parent()
+            .map(Path::to_path_buf)
+    }
+
+    /// This phone's key and the paired Mac, if any (`link.rs`).
+    fn pairing(model_path: &str) -> Option<(sokki_link::iroh::SecretKey, EndpointId)> {
+        let dir = data_dir(model_path)?;
+        let key = std::fs::read_to_string(dir.join("link_key.txt")).ok()?;
+        let key = sokki_link::secret_from_hex(key.trim()).ok()?;
+        let p: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("pairing.json")).ok()?).ok()?;
+        let mac = p["mac"].as_str()?.parse().ok()?;
+        Some((key, mac))
+    }
+
+    /// The open link, if the Mac is reachable.
+    pub(super) fn current() -> Option<Connection> {
+        let mut link = LINK.lock().unwrap();
+        if link.as_ref().is_some_and(|c| c.close_reason().is_some()) {
+            *link = None;
+        }
+        link.clone()
+    }
+
+    /// The path the link uses now: direct or through a relay, and its round trip.
+    fn path(conn: &Connection) -> String {
+        conn.paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| {
+                format!(
+                    "{}, {} ms",
+                    if p.is_ip() { "direct" } else { "relay" },
+                    p.rtt().as_millis()
+                )
+            })
+            .unwrap_or_else(|| "no path".into())
+    }
+
+    fn drop_link() {
+        *LINK.lock().unwrap() = None;
+    }
+
+    /// Opens the link in the background unless it's open or being opened.
+    /// When it is open, pings the Mac so it loads its speech model.
+    pub(super) fn up(model_path: &str) {
+        if REFUSED
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < REFUSED_PAUSE)
+        {
+            return;
+        }
+        if let Some(conn) = current() {
+            rt().spawn(async move {
+                let _ = sokki_link::call_on(&conn, &sokki_link::Request::Ping, &[]).await;
+            });
+            return;
+        }
+        let Some((key, mac)) = pairing(model_path) else {
+            return;
+        };
+        if CONNECTING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Through n0's relay only (still encrypted end to end; the relay
+        // passes bytes on). When the link moved from the relay to a direct
+        // path, the audio of the next dictation reached the Mac ~20 s late:
+        // Robin's Pixel and the emulator, 2026-11-26 (KNOWN_ISSUES K12).
+        // Relay only: first words 0.7–1.3 s, no stall. Debug builds:
+        // `<data>/debug_direct` allows the direct path, to work on K12.
+        let relay_only = !(cfg!(debug_assertions)
+            && data_dir(model_path).is_some_and(|d| d.join("debug_direct").exists()));
+        rt().spawn(async move {
+            let t = Instant::now();
+            let ep = ENDPOINT.lock().unwrap().clone();
+            let ep = match ep {
+                Some(ep) => Ok(ep),
+                None => {
+                    let ep = if relay_only {
+                        Endpoint::builder(sokki_link::iroh::endpoint::presets::N0)
+                            .secret_key(key)
+                            .alpns(vec![sokki_link::ALPN.to_vec()])
+                            .clear_ip_transports()
+                            .bind()
+                            .await
+                            .map_err(|e| e.to_string())
+                    } else {
+                        sokki_link::bind(key).await.map_err(|e| format!("{e:#}"))
+                    };
+                    ep.inspect(|ep| {
+                        *ENDPOINT.lock().unwrap() = Some(ep.clone());
+                    })
+                }
+            };
+            match ep {
+                Ok(ep) => match sokki_link::connect(&ep, mac.into()).await {
+                    Ok(conn) => {
+                        log(&format!(
+                            "Mac link open in {} ms ({})",
+                            t.elapsed().as_millis(),
+                            path(&conn)
+                        ));
+                        let _ = sokki_link::call_on(&conn, &sokki_link::Request::Ping, &[]).await;
+                        *LINK.lock().unwrap() = Some(conn);
+                    }
+                    Err(e) => log(&format!(
+                        "Mac not reachable ({} ms): {e:#}",
+                        t.elapsed().as_millis()
+                    )),
+                },
+                Err(e) => log(&format!("Mac link failed: {e}")),
+            }
+            CONNECTING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// [`Java_dev_verbatim_sokki_SokkiVoice_nativeWords`] over the open link.
+    pub(super) fn words(items: &str) -> Option<String> {
+        // the header stays under the link's 64 KB: at most 60 words, 250 characters each
+        let mut items: Vec<sokki_link::WordToJudge> = serde_json::from_str(items).ok()?;
+        items.truncate(sokki_link::WORDS_PER_CALL);
+        for i in &mut items {
+            let n = i.context.chars().count();
+            if n > sokki_link::WORD_CONTEXT {
+                let skip = n - sokki_link::WORD_CONTEXT;
+                i.context = i.context.chars().skip(skip).collect();
+            }
+        }
+        // the keyboard already sends at most ~56 KB (WordJudge.kt); a safety net for the header
+        while !items.is_empty() && serde_json::to_vec(&items).map_or(0, |v| v.len()) > 60_000 {
+            items.pop();
+        }
+        let conn = current()?;
+        let n = items.len();
+        let answer = rt().block_on(async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                sokki_link::call_on(&conn, &sokki_link::Request::Words { items }, &[]),
+            )
+            .await
+        });
+        match answer {
+            Ok(Ok(v)) => {
+                log(&format!("Mac word judge: {n} words sent, rules back"));
+                Some(v.to_string())
+            }
+            Ok(Err(e)) => {
+                log(&format!("Mac word judge: {e:#}"));
+                None
+            }
+            Err(_) => {
+                log("Mac word judge: no answer in 10 s");
+                None
+            }
+        }
+    }
+
+    const RUNNING: u8 = 0;
+    const FINISHED: u8 = 1;
+    const FAILED: u8 = 2;
+
+    /// One dictation through the Mac; the phone takes over if the Mac
+    /// stops answering.
+    pub(super) fn dictate(
+        mine: usize,
+        model: String,
+        rx: Receiver<Msg>,
+        started: Instant,
+        conn: Connection,
+    ) {
+        let conn_for_log = conn.clone();
+        log(&format!("Mac: dictating ({})", path(&conn)));
+        let (atx, arx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+        let state = Arc::new(AtomicU8::new(RUNNING));
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let keep = Arc::new(AtomicBool::new(false));
+        // The draft is typed: the phone never takes over after it.
+        let drafted = Arc::new(AtomicBool::new(false));
+        let stopped: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        {
+            let (state, last, abandoned, stopped, keep, drafted) = (
+                state.clone(),
+                last.clone(),
+                abandoned.clone(),
+                stopped.clone(),
+                keep.clone(),
+                drafted.clone(),
+            );
+            rt().spawn(async move {
+                let mut first = true;
+                let r = sokki_link::dictate(&conn, arx, |t| {
+                    *last.lock().unwrap() = Instant::now();
+                    if abandoned.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let heard = t.heard as f64 / RATE as f64;
+                    if t.is_final {
+                        // Before FINISHED, so the take-over can't start after it.
+                        if abandoned.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        state.store(FINISHED, Ordering::SeqCst);
+                        send(mine, format!("{FINAL}{}", t.text));
+                        send(mine, DONE.to_string());
+                        log(&format!(
+                            "Mac: done {} ms after stop: {heard:.1} s heard, {} chars",
+                            stopped
+                                .lock()
+                                .unwrap()
+                                .map_or(0, |s| s.elapsed().as_millis()),
+                            t.text.chars().count()
+                        ));
+                    } else if t.draft {
+                        // Once: the keep-alive repeats it.
+                        if !drafted.swap(true, Ordering::SeqCst) {
+                            send(mine, format!("{DRAFT}{}", t.text));
+                            log(&format!(
+                                "Mac: draft {} ms after stop, {} chars",
+                                stopped
+                                    .lock()
+                                    .unwrap()
+                                    .map_or(0, |s| s.elapsed().as_millis()),
+                                t.text.chars().count()
+                            ));
+                        }
+                    } else {
+                        if first && !t.text.is_empty() {
+                            first = false;
+                            log(&format!(
+                                "Mac: first words {} ms after start ({heard:.1} s heard)",
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                        send(mine, format!("{LIVE}{}", t.text));
+                    }
+                })
+                .await;
+                if let Err(e) = r {
+                    let e = format!("{e:#}");
+                    log(&format!("Mac: dictation failed: {e}"));
+                    if e.contains("paired")
+                        || e.contains("can't take")
+                        || e.contains("unknown request")
+                    {
+                        *REFUSED.lock().unwrap() = Some(Instant::now());
+                    }
+                    // Reachable, only not ready: keep the link for the next one.
+                    keep.store(
+                        e.contains("loading") || e.contains("busy"),
+                        Ordering::SeqCst,
+                    );
+                    state.store(FAILED, Ordering::SeqCst);
+                }
+            });
+        }
+        let mut kept: Vec<Vec<f32>> = Vec::new();
+        let audio_started = Instant::now();
+        let take_over_now = |why: &str, kept: Vec<Vec<f32>>, rest: Option<Receiver<Msg>>| {
+            abandoned.store(true, Ordering::SeqCst);
+            if !keep.load(Ordering::SeqCst) {
+                drop_link();
+            }
+            log(&format!(
+                "Mac: {why}; the phone takes over ({:.1} s of audio so far)",
+                kept.iter().map(Vec::len).sum::<usize>() as f64 / RATE as f64
+            ));
+            log(&format!("Mac: link path then: {}", path(&conn_for_log)));
+            take_over(mine, model.clone(), kept, rest, started);
+        };
+        // While listening: send each block, keep a copy.
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Msg::Audio(a)) => {
+                    let pcm = a
+                        .iter()
+                        .map(|s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16)
+                        .collect();
+                    let _ = atx.send(pcm);
+                    kept.push(a);
+                }
+                Ok(Msg::End) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if state.load(Ordering::SeqCst) == FAILED {
+                return take_over_now("failed", kept, Some(rx));
+            }
+            if audio_started.elapsed() > SILENT && last.lock().unwrap().elapsed() > SILENT {
+                return take_over_now("no answer", kept, Some(rx));
+            }
+        }
+        *stopped.lock().unwrap() = Some(Instant::now());
+        drop(atx);
+        // Stopped: the Mac reads the whole dictation (0.3 s at the median,
+        // ~3 s for 3 minutes); give it more before taking over.
+        let audio_s = kept.iter().map(Vec::len).sum::<usize>() as f64 / RATE as f64;
+        // Reading it all again here takes longer than the Mac ever does, so
+        // wait while it says it's at it (a Mac that reads sends something
+        // every second; older ones don't, for them the deadline).
+        let deadline = Duration::from_secs_f64(5.0 + audio_s * 0.05);
+        let since = Instant::now();
+        loop {
+            match state.load(Ordering::SeqCst) {
+                FINISHED => return,
+                // The draft is in the field, ready to send: it stays.
+                FAILED if drafted.load(Ordering::SeqCst) => {
+                    log("Mac: no cleaned text after the draft; the draft stays");
+                    send(mine, DONE.to_string());
+                    return;
+                }
+                FAILED => return take_over_now("failed at the stop", kept, None),
+                _ if since.elapsed() > deadline && last.lock().unwrap().elapsed() > SILENT => {
+                    if drafted.load(Ordering::SeqCst) {
+                        abandoned.store(true, Ordering::SeqCst);
+                        log("Mac: no cleaned text in time; the draft stays");
+                        send(mine, DONE.to_string());
+                        return;
+                    }
+                    return take_over_now("no final text in time", kept, None);
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
 }
 
 /// Microphone audio: 16 kHz mono, 16-bit.
@@ -321,7 +749,7 @@ pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativeStop(_env: JNIEn
     }
 }
 
-/// The next message: "\0text:<text>", "\0final:<text>", "\0done",
+/// The next message: "\0text:<text>", "\0live:<text>", "\0final:<text>", "\0done",
 /// "\0error:<message>", or null. Of several "\0text:" in a row only the
 /// newest counts, so the older ones are skipped.
 #[unsafe(no_mangle)]
@@ -333,7 +761,11 @@ pub extern "system" fn Java_dev_verbatim_sokki_SokkiVoice_nativePoll(
     if out.is_empty() {
         return std::ptr::null_mut();
     }
-    while out.len() > 1 && out[0].starts_with(TEXT) && out[1].starts_with(TEXT) {
+    while out.len() > 1
+        && ((out[0].starts_with(TEXT) && out[1].starts_with(TEXT))
+            || (out[0].starts_with(LIVE) && out[1].starts_with(LIVE))
+            || (out[0].starts_with(PARTS) && out[1].starts_with(PARTS)))
+    {
         out.remove(0);
     }
     let s = out.remove(0);

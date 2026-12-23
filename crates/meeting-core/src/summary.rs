@@ -35,8 +35,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::cli_llm::{self, CliKind, CliRequest};
 use crate::lang::{detect_language, estimate_tokens, Language};
-use crate::{ActionItem, MeetingSummary, Summarizer, Transcript};
+use crate::{format_mmss, ActionItem, MeetingSummary, Summarizer, Transcript};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -47,6 +48,10 @@ pub enum Backend {
     OpenAiCompatible,
     /// Anthropic Messages API (`{base_url}/messages`, `x-api-key`).
     Anthropic,
+    /// A coding CLI the person already has, run headless under their own
+    /// login (`crate::cli_llm`). `base_url` is the CLI binary's path,
+    /// `model` its model name or alias (empty: the CLI's default).
+    Cli(CliKind),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +99,83 @@ pub struct LlmConfig {
     /// in the prompt so the notes spell them right even where speech
     /// recognition misheard them.
     pub glossary: Vec<String>,
+    /// CLI backends: run the CLI in macOS's background band (work done
+    /// while a meeting records). Ignored by the HTTP backends.
+    pub background: bool,
+    /// Send a meeting read in one pass as one line per speaker turn
+    /// ([`speaker_turns`]). On for the built-in Gemma, where it halved the
+    /// R16 errors; off elsewhere: Claude's notes got worse with it (0 → 6
+    /// R16 errors in 8 summaries), other models were not measured
+    /// (`docs/research/summary-mixups-2026-12.md`).
+    pub speaker_turns: bool,
+    /// The person's own prompt for a meeting read in one pass, as a
+    /// template ([`DEFAULT_PROMPT`] with its `{{…}}` fields). Empty:
+    /// Sokki's, sent exactly as measured.
+    pub prompt: String,
+    /// Check names while writing the summary ([`crate::name_check`]): only
+    /// for a meeting read in one pass. `None`: off (the built-in model,
+    /// Ollama, the setting off).
+    pub name_check: Option<crate::name_check::NameCheck>,
 }
+
+/// The whole prompt of a meeting read in one pass, as the person sees and
+/// edits it (`meetings.summary_prompt`, `sokki prompt set summary`). Sokki
+/// fills in the `{{…}}` fields: `{{language}}` ("German. Schreibe alles auf
+/// Deutsch"), and whole lines that are left out when empty: `{{speakers}}`,
+/// `{{recorder}}`, `{{glossary}}`, `{{cite_rule}}`, `{{reply_shape}}` (the
+/// JSON the app reads; added at the end when the text has none). Rendered
+/// unchanged, it is byte for byte the prompt measured on the R16 set
+/// (`docs/research/summary-mixups-2026-12.md`; test
+/// `default_prompt_is_todays_prompt`). Long meetings read in parts keep
+/// Sokki's prompts.
+pub const DEFAULT_PROMPT: &str = r#"You write meeting notes from the transcript of a recorded meeting.
+
+Rules:
+- Use only information that is explicitly stated. Never invent facts, names, numbers, dates, owners, decisions or tasks. If something is unclear, leave it out.
+- Keep concrete facts exactly as stated: amounts, prices, percentages, numbers, dates, weekdays and deadlines.
+- Write all text values in {{language}}.
+{{speakers}}
+- Attribute statements and commitments to the speaker who made them (the label on that line). When a speaker assigns a task to "du"/"you", the owner is the person addressed, usually the previous speaker. Asking a question about something does not make a speaker its owner.
+- Keep people, customers and projects apart. Every detail (a time, a date, a weekday, an availability, a number, a task) belongs to the person or topic it was said about; never move it to another one.
+- A task is something someone will still do after the meeting. If the speaker says it is already done, it is not a task. Name the customer or project each task is about.
+- Leave out greetings and pure small talk. Personal news (someone is ill, on holiday) may stay in one short point.
+{{recorder}}
+- The transcript comes from speech recognition and may contain misheard words. Read past obvious errors; do not quote them.
+{{glossary}}
+{{cite_rule}}
+
+Answer with one JSON object in exactly this shape:
+{{reply_shape}}
+
+- "title": a short title for the meeting, at most 8 words, no date.
+- "summary": list of 3 to 8 short bullet points (objects with "text" and "cites") covering the main topics and outcomes.
+- "decisions": list of objects with "text" and "cites", what the participants agreed to do or not to do, including agreeing to wait for something. [] if nothing was agreed.
+- "action_items": list of objects; "owner" is the person who committed to or was assigned the task (speaker label or name), or null if not clear; "text" is the task, including its deadline if one was stated; "cites" as above. [] if none.
+- "tldr": one or two plain sentences on top of the notes: the outcome of the meeting, what someone who missed it needs to know first. Only what the points, decisions and tasks above say.
+
+Return only the JSON object, no other text."#;
+
+/// The prompt of a meeting read in one pass as the model gets it, with the
+/// person's own prompt (empty: Sokki's), no speakers and no dictionary:
+/// `sokki prompt get summary --full`.
+pub fn full_prompt(prompt: &str, lang: Language) -> String {
+    LlmSummarizer::new(LlmConfig {
+        prompt: prompt.trim().to_string(),
+        ..LlmConfig::ollama("")
+    })
+    .system_prompt(lang, &[], Mode::Final)
+}
+
+/// Sokki's rules, in the measured order around the language and speaker
+/// lines; for the prompts of a long meeting's parts (and in
+/// [`DEFAULT_PROMPT`]).
+const RULES: &str = "- Use only information that is explicitly stated. Never invent facts, names, numbers, dates, owners, decisions or tasks. If something is unclear, leave it out.
+- Keep concrete facts exactly as stated: amounts, prices, percentages, numbers, dates, weekdays and deadlines.
+- Attribute statements and commitments to the speaker who made them (the label on that line). When a speaker assigns a task to \"du\"/\"you\", the owner is the person addressed, usually the previous speaker. Asking a question about something does not make a speaker its owner.
+- Keep people, customers and projects apart. Every detail (a time, a date, a weekday, an availability, a number, a task) belongs to the person or topic it was said about; never move it to another one.
+- A task is something someone will still do after the meeting. If the speaker says it is already done, it is not a task. Name the customer or project each task is about.
+- Leave out greetings and pure small talk. Personal news (someone is ill, on holiday) may stay in one short point.
+";
 
 impl LlmConfig {
     /// Local Ollama at `http://localhost:11434`.
@@ -115,6 +196,10 @@ impl LlmConfig {
             language: None,
             keep_alive: Some("1m".into()),
             glossary: Vec::new(),
+            background: false,
+            speaker_turns: false,
+            prompt: String::new(),
+            name_check: None,
         }
     }
 
@@ -147,6 +232,21 @@ impl LlmConfig {
             ..Self::ollama(model)
         }
     }
+
+    /// A coding CLI at `binary` (`crate::cli_llm`). Its models have large
+    /// contexts (Claude 200k+, OpenAI 272k+): one request per meeting.
+    pub fn cli(kind: CliKind, binary: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            backend: Backend::Cli(kind),
+            base_url: binary.into(),
+            context_tokens: 128_000,
+            max_output_tokens: 16_000,
+            timeout: Duration::from_secs(600),
+            prompt_ms_per_token: 0,
+            keep_alive: None,
+            ..Self::ollama(model)
+        }
+    }
 }
 
 /// Numbers about one summarise run, for logs and tests.
@@ -162,6 +262,9 @@ pub struct SummaryStats {
     /// Requests repeated because the reply was not valid JSON.
     pub parse_retries: usize,
     pub elapsed: Duration,
+    /// What the names check found ([`crate::name_check::NameFix`]), as the
+    /// model reported it; empty without the check.
+    pub name_fixes: Vec<crate::name_check::NameFix>,
 }
 
 pub struct LlmSummarizer {
@@ -183,6 +286,8 @@ pub struct LlmSummarizer {
     /// Some runners (e.g. Ollama's MLX runner in 0.40) answer HTTP 501
     /// "structured output is unavailable".
     ollama_format: AtomicU8,
+    /// CLI: 0 ask for the summary's JSON schema, 1 plain text.
+    cli_plain: AtomicU8,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +301,130 @@ struct Msg {
 /// into a list anyway (seen with qwen3.5:9b without structured output); the
 /// list is joined into "- " lines in code.
 const JSON_SHAPE: &str = r#"{"title": "...", "summary": ["...", "..."], "decisions": ["..."], "action_items": [{"owner": "..." or null, "text": "..."}]}"#;
+
+/// The reply shape for a meeting read in one pass: every point names the
+/// numbered transcript lines it comes from. Asking for them made the points
+/// themselves more reliable (90 % fully supported against 83 %, real
+/// meetings 83 % against 71 %; `docs/research/summary-citations-2026-11.md`).
+/// The app shows citations found by word matching on the points
+/// (`crate::cite`), which hit the right lines more often than these.
+const JSON_SHAPE_CITED: &str = r#"{"title": "...", "summary": [{"text": "...", "cites": [12, 13]}], "decisions": [{"text": "...", "cites": [40]}], "action_items": [{"owner": "..." or null, "text": "...", "cites": [41]}], "tldr": "..."}"#;
+
+/// [`JSON_SHAPE`] for the final notes of a meeting read in parts: with
+/// the short version on top.
+const JSON_SHAPE_TLDR: &str = r#"{"title": "...", "summary": ["...", "..."], "decisions": ["..."], "action_items": [{"owner": "..." or null, "text": "..."}], "tldr": "..."}"#;
+
+/// What the model is told about the short version on top of the notes
+/// (Robin, 3.12.2026: every summary starts with one). It comes last in the
+/// reply, so the model writes it from its own points.
+const TLDR_RULE: &str = "- \"tldr\": one or two plain sentences on top of the notes: the outcome of the meeting, what someone who missed it needs to know first. Only what the points, decisions and tasks above say.\n";
+
+/// The rule that comes with [`JSON_SHAPE_CITED`].
+const CITE_RULE: &str = "- Every transcript line starts with its number, like #12. For every point, decision and task, list in \"cites\" the numbers of the 1 to 4 lines that state it most directly. Cite only lines that really say it.\n";
+
+/// [`CITE_RULE`] for a transcript sent as [`speaker_turns`].
+const CITE_RULE_TURNS: &str = "- Every transcript line is one speaker's turn and starts with its number, like #12. For every point, decision and task, list in \"cites\" the numbers of the 1 to 4 lines that state it most directly. Cite only lines that really say it.\n";
+
+/// The transcript as one line per speaker turn: consecutive lines of the same
+/// speaker joined, at the first line's time; [`CITE_RULE_TURNS`] says so.
+/// Together they halved Gemma's R16 errors (ideas written up as tasks, tasks for the
+/// wrong person: 2.9 → 1.4 per summary on 7 real calls, three rounds of
+/// blind judges, lower in every meeting; why is not clear,
+/// `docs/research/summary-mixups-2026-12.md`).
+fn speaker_turns(t: &Transcript) -> String {
+    let mut turns: Vec<(f64, &str, Vec<&str>)> = Vec::new();
+    for s in &t.segments {
+        let text = s.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match turns.last_mut() {
+            Some((_, spk, parts)) if *spk == s.speaker.as_str() => parts.push(text),
+            _ => turns.push((s.start_s, s.speaker.as_str(), vec![text])),
+        }
+    }
+    turns
+        .iter()
+        .map(|(start, spk, parts)| format!("[{}] {spk}: {}", format_mmss(*start), parts.join(" ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// "[00:03] Anna: Hi." lines as "#1 [00:03] Anna: Hi.", for [`JSON_SHAPE_CITED`].
+fn number_lines(text: &str) -> String {
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| format!("#{} {l}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// At most this many facts under one of the person's own note lines.
+pub const MAX_ADDED: usize = 3;
+
+/// The instruction for [`LlmSummarizer::combine_notes`].
+fn combine_prompt(lang: Language) -> String {
+    format!(
+        "You complete a person's own meeting notes from the meeting transcript. \
+During the meeting they typed short lines; you get them numbered. For each line, \
+write what the transcript says about it: at most {MAX_ADDED} short facts, such as numbers, \
+dates, who does what, what was decided or left open. Each fact is one short sentence in {}. \
+Do not repeat or reword the line itself. Add nothing the transcript does not say. \
+If the transcript says nothing about a line, give an empty list. \
+Answer with JSON only: {{\"notes\": [{{\"n\": 1, \"added\": [\"...\"]}}]}}",
+        lang.name()
+    )
+}
+
+/// Reads the reply of [`LlmSummarizer::combine_notes`]: one list per line,
+/// in order. Accepts a bare list too, and ignores unknown line numbers.
+pub fn parse_combined(reply: &str, lines: usize) -> Result<Vec<Vec<String>>> {
+    let text = strip_fences(&strip_think(reply));
+    let start = text
+        .find(['{', '['])
+        .ok_or_else(|| anyhow!("no JSON in the reply"))?;
+    let v: Value = serde_json::from_str(text[start..].trim())
+        .or_else(|_| {
+            // Trailing words after the JSON.
+            let end = text.rfind(['}', ']']).unwrap_or(text.len() - 1);
+            serde_json::from_str(&text[start..=end])
+        })
+        .context("the reply is not JSON")?;
+    let items = match &v {
+        Value::Array(a) => a.clone(),
+        Value::Object(_) => get(&v, &["notes", "lines", "items"])
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| anyhow!("no \"notes\" list in the reply"))?,
+        _ => bail!("the reply is not a JSON object"),
+    };
+    let mut out = vec![Vec::new(); lines];
+    for (i, item) in items.iter().enumerate() {
+        let n = get(item, &["n", "line", "number", "id"])
+            .and_then(|x| {
+                x.as_u64()
+                    .or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .map(|n| n as usize)
+            .unwrap_or(i + 1);
+        if n == 0 || n > lines {
+            continue;
+        }
+        let added = list_of_strings(get(item, &["added", "facts", "additions", "notes"]));
+        out[n - 1].extend(
+            added
+                .into_iter()
+                .map(|a| {
+                    a.trim()
+                        .trim_start_matches(['-', '*', '•'])
+                        .trim()
+                        .to_string()
+                })
+                .filter(|a| !a.is_empty()),
+        );
+    }
+    Ok(out)
+}
 
 /// Prompt overhead estimate (system prompt + wrapper), in tokens.
 const PROMPT_OVERHEAD_TOKENS: usize = 900;
@@ -223,6 +452,7 @@ impl LlmSummarizer {
             anth_no_fallback: AtomicU8::new(0),
             ollama_no_think: AtomicU8::new(0),
             ollama_format: AtomicU8::new(0),
+            cli_plain: AtomicU8::new(0),
         }
     }
 
@@ -233,6 +463,7 @@ impl LlmSummarizer {
         self.ollama_format.store(2, Ordering::Relaxed);
         self.oa_mode.store(2, Ordering::Relaxed);
         self.anth_format.store(1, Ordering::Relaxed);
+        self.cli_plain.store(1, Ordering::Relaxed);
         let msgs = vec![
             Msg {
                 role: "system",
@@ -244,7 +475,27 @@ impl LlmSummarizer {
             },
         ];
         let mut stats = SummaryStats::default();
-        let reply = self.chat(&msgs, &mut stats)?;
+        let reply = self.chat(&msgs, &mut stats, &summary_schema())?;
+        Ok(strip_fences(&strip_think(&reply)))
+    }
+
+    /// A JSON answer in the shape of `schema` (structured output where the
+    /// provider has it, else the prompt alone), for small jobs such as the
+    /// word judge. Returns the reply text with `<think>` blocks and code
+    /// fences removed; the caller parses it.
+    pub fn chat_json(&self, system: &str, user: &str, schema: &Value) -> Result<String> {
+        let msgs = vec![
+            Msg {
+                role: "system",
+                content: system.to_string(),
+            },
+            Msg {
+                role: "user",
+                content: user.to_string(),
+            },
+        ];
+        let mut stats = SummaryStats::default();
+        let reply = self.chat(&msgs, &mut stats, schema)?;
         Ok(strip_fences(&strip_think(&reply)))
     }
 
@@ -297,17 +548,38 @@ impl LlmSummarizer {
 
         let budget = self.transcript_budget();
         let summary = if stats.estimated_tokens <= budget.min(self.cfg.single_pass_tokens) {
+            let lines = if self.cfg.speaker_turns {
+                let turns = speaker_turns(transcript);
+                log::info!(
+                    "Summary: {} transcript lines sent as {} speaker turns",
+                    transcript.segments.len(),
+                    turns.lines().count()
+                );
+                turns
+            } else {
+                text.clone()
+            };
+            let mut system = self.system_prompt(lang, &speakers, Mode::Final);
+            if let Some(check) = &self.cfg.name_check {
+                let rule = crate::name_check::rule(check);
+                // Among the rules, before the answer's shape; at the end of
+                // a person's own prompt without one.
+                match system.find("\nAnswer with one JSON object") {
+                    Some(at) => system.insert_str(at, &format!("\n{}", rule.trim_end())),
+                    None => system.push_str(&format!("\n{rule}")),
+                }
+            }
             let msgs = vec![
                 Msg {
                     role: "system",
-                    content: self.system_prompt(lang, &speakers, Mode::Final),
+                    content: system,
                 },
                 Msg {
                     role: "user",
-                    content: format!("Transcript:\n\n{text}"),
+                    content: format!("Transcript:\n\n{}", number_lines(&lines)),
                 },
             ];
-            self.ask_json(&msgs, &mut stats)?
+            self.ask_json(&msgs, &mut stats, Mode::Final)?
         } else {
             stats.map_reduce = true;
             let chunks = chunk_lines(
@@ -337,7 +609,7 @@ impl LlmSummarizer {
                     },
                 ];
                 let part = self
-                    .ask_json(&msgs, &mut stats)
+                    .ask_json(&msgs, &mut stats, Mode::Map)
                     .with_context(|| format!("summarising part {} of {}", i + 1, chunks.len()))?;
                 partials.push((span_label(chunk), part));
             }
@@ -345,6 +617,85 @@ impl LlmSummarizer {
         };
         stats.elapsed = started.elapsed();
         Ok((clean_summary(summary, &speakers), stats))
+    }
+
+    /// What the transcript says about each of the person's own note lines
+    /// ([`crate::own_notes`]): up to [`MAX_ADDED`] short facts per line, in
+    /// the meeting's language. The lines themselves are never sent back by
+    /// the model; code keeps them word for word. A long transcript is read
+    /// in parts and the facts are merged. Uses plain replies (no summary
+    /// schema), so call it on its own summarizer.
+    pub fn combine_notes(
+        &self,
+        lines: &[String],
+        transcript: &Transcript,
+    ) -> Result<Vec<Vec<String>>> {
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = transcript.to_plain_text();
+        if text.trim().is_empty() {
+            return Ok(vec![Vec::new(); lines.len()]);
+        }
+        let lang = self
+            .cfg
+            .language
+            .unwrap_or_else(|| detect_language(&text).unwrap_or(Language::German));
+        let numbered: String = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{}. {}\n", i + 1, l))
+            .collect();
+        let system = combine_prompt(lang);
+        let budget = self
+            .transcript_budget()
+            .saturating_sub(estimate_tokens(&numbered))
+            .max(500);
+        let tokens = estimate_tokens(&text);
+        let chunks = if tokens <= budget.min(self.cfg.single_pass_tokens) {
+            vec![text]
+        } else {
+            chunk_lines(
+                &text,
+                part_tokens(tokens, budget.min(self.cfg.map_chunk_tokens)),
+            )
+        };
+        let mut out: Vec<Vec<String>> = vec![Vec::new(); lines.len()];
+        let n = chunks.len();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let part = if n == 1 {
+                "Transcript".to_string()
+            } else {
+                format!(
+                    "Part {} of {} of the transcript ({})",
+                    i + 1,
+                    n,
+                    span_label(chunk)
+                )
+            };
+            let user = format!("My notes:\n{numbered}\n{part}:\n\n{chunk}");
+            let mut tries = 0;
+            let got = loop {
+                tries += 1;
+                match self
+                    .chat_plain(&system, &user)
+                    .and_then(|r| parse_combined(&r, lines.len()))
+                {
+                    Ok(g) => break g,
+                    Err(_) if tries < 2 => {}
+                    Err(e) => return Err(e).context("adding to the own notes"),
+                }
+            };
+            for (k, added) in got.into_iter().enumerate() {
+                for a in added {
+                    let dup = out[k].iter().any(|x| x.eq_ignore_ascii_case(&a));
+                    if !dup && out[k].len() < MAX_ADDED && !a.eq_ignore_ascii_case(&lines[k]) {
+                        out[k].push(a);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Tokens available for transcript text in one request.
@@ -382,7 +733,7 @@ impl LlmSummarizer {
                     },
                 ];
                 return self
-                    .ask_json(&msgs, stats)
+                    .ask_json(&msgs, stats, Mode::Reduce)
                     .context("combining partial notes");
             }
             // Too long: combine neighbouring partials in groups first.
@@ -434,7 +785,7 @@ impl LlmSummarizer {
                 ];
                 next.push((
                     span,
-                    self.ask_json(&msgs, stats)
+                    self.ask_json(&msgs, stats, Mode::ReduceIntermediate)
                         .context("combining partial notes")?,
                 ));
             }
@@ -442,7 +793,91 @@ impl LlmSummarizer {
         }
     }
 
+    /// The person's own prompt ([`DEFAULT_PROMPT`]'s form) with its fields
+    /// filled in. A line that is only a field and comes out empty is left
+    /// out; without `{{reply_shape}}` the reply's shape goes at the end, so
+    /// the app can still read the answer.
+    fn render_prompt(&self, template: &str, lang: Language, speakers: &[String]) -> String {
+        let language = format!(
+            "{}{}",
+            lang.name(),
+            match lang {
+                Language::German => ". Schreibe alles auf Deutsch",
+                Language::English => "",
+            }
+        );
+        let speakers_line = if speakers.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "- Speakers: {}. Refer to people exactly by these labels or by names that are actually said in the transcript. Do not guess real names for generic labels like \"Speaker 2\".",
+                speakers.join(", ")
+            )
+        };
+        let recorder = self
+            .cfg
+            .user_name
+            .as_deref()
+            .filter(|u| speakers.iter().any(|s| s == u))
+            .map(|u| format!("- \"{u}\" is the person who recorded the meeting."))
+            .unwrap_or_default();
+        let glossary: Vec<&str> = self
+            .cfg
+            .glossary
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let glossary = if glossary.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "- Names and terms, correctly spelled: {}. Speech recognition often mishears them; where the text clearly means one of them, write it exactly as listed.",
+                glossary.join(", ")
+            )
+        };
+        let cite_rule = if self.cfg.speaker_turns {
+            CITE_RULE_TURNS
+        } else {
+            CITE_RULE
+        }
+        .trim_end()
+        .to_string();
+        let fields: [(&str, &str); 6] = [
+            ("{{language}}", &language),
+            ("{{speakers}}", &speakers_line),
+            ("{{recorder}}", &recorder),
+            ("{{glossary}}", &glossary),
+            ("{{cite_rule}}", &cite_rule),
+            ("{{reply_shape}}", JSON_SHAPE_CITED),
+        ];
+        let mut out: Vec<String> = Vec::new();
+        for line in template.lines() {
+            let only_field = fields.iter().find(|(k, _)| line.trim() == *k);
+            if let Some((_, v)) = only_field {
+                if v.is_empty() {
+                    continue;
+                }
+            }
+            let mut l = line.to_string();
+            for (k, v) in &fields {
+                l = l.replace(k, v);
+            }
+            out.push(l);
+        }
+        let mut p = out.join("\n");
+        if !template.contains("{{reply_shape}}") {
+            p.push_str(&format!(
+                "\n\nAnswer with one JSON object in exactly this shape:\n{JSON_SHAPE_CITED}\n\nReturn only the JSON object, no other text."
+            ));
+        }
+        p
+    }
+
     fn system_prompt(&self, lang: Language, speakers: &[String], mode: Mode) -> String {
+        if matches!(mode, Mode::Final) && !self.cfg.prompt.trim().is_empty() {
+            return self.render_prompt(self.cfg.prompt.trim(), lang, speakers);
+        }
         let mut p = String::new();
         p.push_str(match mode {
             Mode::Final => "You write meeting notes from the transcript of a recorded meeting.\n",
@@ -451,8 +886,13 @@ impl LlmSummarizer {
             Mode::ReduceIntermediate => "You combine notes that were taken on consecutive parts of one meeting into one set of notes for that stretch of the meeting.\n",
         });
         p.push_str("\nRules:\n");
-        p.push_str("- Use only information that is explicitly stated. Never invent facts, names, numbers, dates, owners, decisions or tasks. If something is unclear, leave it out.\n");
-        p.push_str("- Keep concrete facts exactly as stated: amounts, prices, percentages, numbers, dates, weekdays and deadlines.\n");
+        // Sokki's rules go out in their measured order, the language and
+        // speaker lines between them; the person's own rules after both.
+        let rules: Vec<&str> = RULES.lines().collect();
+        for r in &rules[..2] {
+            p.push_str(r);
+            p.push('\n');
+        }
         p.push_str(&format!(
             "- Write all text values in {}.{}\n",
             lang.name(),
@@ -467,10 +907,10 @@ impl LlmSummarizer {
                 speakers.join(", ")
             ));
         }
-        p.push_str("- Attribute statements and commitments to the speaker who made them (the label on that line). When a speaker assigns a task to \"du\"/\"you\", the owner is the person addressed, usually the previous speaker. Asking a question about something does not make a speaker its owner.\n");
-        p.push_str("- Keep people, customers and projects apart. Every detail (a time, a date, a weekday, an availability, a number, a task) belongs to the person or topic it was said about; never move it to another one.\n");
-        p.push_str("- A task is something someone will still do after the meeting. If the speaker says it is already done, it is not a task. Name the customer or project each task is about.\n");
-        p.push_str("- Leave out greetings and pure small talk. Personal news (someone is ill, on holiday) may stay in one short point.\n");
+        for r in &rules[2..] {
+            p.push_str(r);
+            p.push('\n');
+        }
         if let Some(u) = self
             .cfg
             .user_name
@@ -497,18 +937,29 @@ impl LlmSummarizer {
                 glossary.join(", ")
             ));
         }
+        if matches!(mode, Mode::Final) {
+            p.push_str(if self.cfg.speaker_turns {
+                CITE_RULE_TURNS
+            } else {
+                CITE_RULE
+            });
+        }
         if matches!(mode, Mode::Reduce | Mode::ReduceIntermediate) {
             p.push_str("- Merge duplicates. Keep every decision and task unless a later part explicitly changed or cancelled it; then keep only the final state.\n");
         }
         p.push_str("\nAnswer with one JSON object in exactly this shape:\n");
-        p.push_str(JSON_SHAPE);
+        p.push_str(match mode {
+            Mode::Final => JSON_SHAPE_CITED,
+            Mode::Reduce => JSON_SHAPE_TLDR,
+            Mode::Map | Mode::ReduceIntermediate => JSON_SHAPE,
+        });
         p.push_str("\n\n");
         match mode {
             Mode::Final => {
                 p.push_str(
                     "- \"title\": a short title for the meeting, at most 8 words, no date.\n",
                 );
-                p.push_str("- \"summary\": list of 3 to 8 short bullet points (strings) covering the main topics and outcomes.\n");
+                p.push_str("- \"summary\": list of 3 to 8 short bullet points (objects with \"text\" and \"cites\") covering the main topics and outcomes.\n");
             }
             Mode::Reduce => {
                 p.push_str(
@@ -521,16 +972,46 @@ impl LlmSummarizer {
                 p.push_str("- \"summary\": list of up to 12 bullet points (strings) with all topics, facts, numbers, dates and open questions of this part.\n");
             }
         }
-        p.push_str("- \"decisions\": list of strings, what the participants agreed to do or not to do, including agreeing to wait for something. [] if nothing was agreed.\n");
-        p.push_str("- \"action_items\": list of objects; \"owner\" is the person who committed to or was assigned the task (speaker label or name), or null if not clear; \"text\" is the task, including its deadline if one was stated. [] if none.\n");
+        p.push_str(if matches!(mode, Mode::Final) {
+            "- \"decisions\": list of objects with \"text\" and \"cites\","
+        } else {
+            "- \"decisions\": list of strings,"
+        });
+        p.push_str(" what the participants agreed to do or not to do, including agreeing to wait for something. [] if nothing was agreed.\n");
+        p.push_str("- \"action_items\": list of objects; \"owner\" is the person who committed to or was assigned the task (speaker label or name), or null if not clear; \"text\" is the task, including its deadline if one was stated");
+        if matches!(mode, Mode::Final) {
+            p.push_str("; \"cites\" as above");
+        }
+        p.push_str(". [] if none.\n");
+        if matches!(mode, Mode::Final | Mode::Reduce) {
+            p.push_str(TLDR_RULE);
+        }
         p.push_str("\nReturn only the JSON object, no other text.");
         p
     }
 
     /// Sends the messages, parses the reply; on a parse failure asks once more.
-    fn ask_json(&self, msgs: &[Msg], stats: &mut SummaryStats) -> Result<MeetingSummary> {
-        let reply = self.chat(msgs, stats)?;
+    fn ask_json(
+        &self,
+        msgs: &[Msg],
+        stats: &mut SummaryStats,
+        mode: Mode,
+    ) -> Result<MeetingSummary> {
+        let checking = matches!(mode, Mode::Final) && self.cfg.name_check.is_some();
+        let (schema, shape) = match mode {
+            Mode::Final if checking => (
+                crate::name_check::with_fixes(summary_schema_cited()),
+                JSON_SHAPE_CITED,
+            ),
+            Mode::Final => (summary_schema_cited(), JSON_SHAPE_CITED),
+            Mode::Reduce => (summary_schema_tldr(), JSON_SHAPE_TLDR),
+            Mode::Map | Mode::ReduceIntermediate => (summary_schema(), JSON_SHAPE),
+        };
+        let reply = self.chat(msgs, stats, &schema)?;
         debug_reply(&reply);
+        if checking {
+            stats.name_fixes = crate::name_check::parse(&reply);
+        }
         match parse_summary_json(&reply) {
             Ok(s) => Ok(s),
             Err(first) => {
@@ -540,11 +1021,14 @@ impl LlmSummarizer {
                 let mut retry = msgs.to_vec();
                 if let Some(last) = retry.iter_mut().rev().find(|m| m.role == "user") {
                     last.content.push_str(&format!(
-                        "\n\nNote: a previous answer to this was not valid JSON ({first}). Answer with only one valid JSON object in exactly this shape: {JSON_SHAPE}"
+                        "\n\nNote: a previous answer to this was not valid JSON ({first}). Answer with only one valid JSON object in exactly this shape: {shape}"
                     ));
                 }
-                let reply2 = self.chat(&retry, stats)?;
+                let reply2 = self.chat(&retry, stats, &schema)?;
                 debug_reply(&reply2);
+                if checking {
+                    stats.name_fixes = crate::name_check::parse(&reply2);
+                }
                 parse_summary_json(&reply2).map_err(|second| {
                     anyhow!(
                         "model did not return valid JSON after a retry: {second}; first error: {first}; reply: {}",
@@ -555,11 +1039,89 @@ impl LlmSummarizer {
         }
     }
 
-    fn chat(&self, msgs: &[Msg], stats: &mut SummaryStats) -> Result<String> {
+    fn chat(&self, msgs: &[Msg], stats: &mut SummaryStats, schema: &Value) -> Result<String> {
         match self.cfg.backend {
-            Backend::Ollama => self.chat_ollama(msgs, stats),
-            Backend::OpenAiCompatible => self.chat_openai(msgs, stats),
-            Backend::Anthropic => self.chat_anthropic(msgs, stats),
+            Backend::Ollama => self.chat_ollama(msgs, stats, schema),
+            Backend::OpenAiCompatible => self.chat_openai(msgs, stats, schema),
+            Backend::Anthropic => self.chat_anthropic(msgs, stats, schema),
+            Backend::Cli(kind) => self.chat_cli(kind, msgs, stats, schema),
+        }
+    }
+
+    /// One request to a coding CLI. Logs the model and the time it took.
+    fn chat_cli(
+        &self,
+        kind: CliKind,
+        msgs: &[Msg],
+        stats: &mut SummaryStats,
+        schema: &Value,
+    ) -> Result<String> {
+        let system: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect();
+        let turns: Vec<&Msg> = msgs.iter().filter(|m| m.role != "system").collect();
+        // One prompt: a single user turn as it is; a conversation with its
+        // speakers named.
+        let prompt = if turns.len() == 1 {
+            turns[0].content.clone()
+        } else {
+            turns
+                .iter()
+                .map(|m| format!("[{}]\n{}", m.role, m.content))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let plain = self.cli_plain.load(Ordering::Relaxed) == 1;
+        stats.requests += 1;
+        let binary = std::path::PathBuf::from(&self.cfg.base_url);
+        let req = CliRequest {
+            kind,
+            binary: &binary,
+            model: &self.cfg.model,
+            system: &system.join("\n\n"),
+            prompt: &prompt,
+            schema: (!plain).then_some(schema),
+            timeout: self.request_timeout(estimate_tokens(&prompt)),
+            background: self.cfg.background,
+            agent: None,
+            session: None,
+            // Only the summary's own request with the names check, never
+            // a title, own notes or a plain answer.
+            web_search: self.cfg.name_check.as_ref().is_some_and(|c| c.web)
+                && schema
+                    .get("properties")
+                    .is_some_and(|p| p.get("name_fixes").is_some())
+                && !plain,
+        };
+        let tokens = estimate_tokens(&prompt);
+        match cli_llm::run(&req) {
+            Ok(a) => {
+                log::info!(
+                    "Language model: {} {} answered in {:.1} s (~{tokens} prompt tokens)",
+                    kind.label(),
+                    if a.model.is_empty() {
+                        "(default model)"
+                    } else {
+                        a.model.as_str()
+                    },
+                    a.elapsed.as_secs_f64()
+                );
+                Ok(a.text)
+            }
+            Err(e) => {
+                log::warn!(
+                    "Language model: {} {} failed (~{tokens} prompt tokens): {e:#}",
+                    kind.label(),
+                    if self.cfg.model.is_empty() {
+                        "(default model)"
+                    } else {
+                        self.cfg.model.as_str()
+                    },
+                );
+                Err(e)
+            }
         }
     }
 
@@ -618,7 +1180,12 @@ impl LlmSummarizer {
             .max(Duration::from_secs(60) + Duration::from_millis(prompt))
     }
 
-    fn chat_ollama(&self, msgs: &[Msg], stats: &mut SummaryStats) -> Result<String> {
+    fn chat_ollama(
+        &self,
+        msgs: &[Msg],
+        stats: &mut SummaryStats,
+        schema: &Value,
+    ) -> Result<String> {
         let url = format!("{}/api/chat", self.cfg.base_url.trim_end_matches('/'));
         loop {
             let mut body = json!({
@@ -642,7 +1209,7 @@ impl LlmSummarizer {
             }
             let format = self.ollama_format.load(Ordering::Relaxed);
             match format {
-                0 => body["format"] = summary_schema(),
+                0 => body["format"] = schema.clone(),
                 1 => body["format"] = json!("json"),
                 _ => {}
             }
@@ -682,7 +1249,12 @@ impl LlmSummarizer {
         }
     }
 
-    fn chat_openai(&self, msgs: &[Msg], stats: &mut SummaryStats) -> Result<String> {
+    fn chat_openai(
+        &self,
+        msgs: &[Msg],
+        stats: &mut SummaryStats,
+        schema: &Value,
+    ) -> Result<String> {
         let url = format!(
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
@@ -711,7 +1283,7 @@ impl LlmSummarizer {
                 0 => {
                     body["response_format"] = json!({
                         "type": "json_schema",
-                        "json_schema": { "name": "meeting_summary", "schema": summary_schema() },
+                        "json_schema": { "name": "meeting_summary", "schema": schema },
                     })
                 }
                 1 => body["response_format"] = json!({ "type": "json_object" }),
@@ -755,7 +1327,12 @@ impl LlmSummarizer {
 }
 
 impl LlmSummarizer {
-    fn chat_anthropic(&self, msgs: &[Msg], stats: &mut SummaryStats) -> Result<String> {
+    fn chat_anthropic(
+        &self,
+        msgs: &[Msg],
+        stats: &mut SummaryStats,
+        schema: &Value,
+    ) -> Result<String> {
         let url = format!("{}/messages", self.cfg.base_url.trim_end_matches('/'));
         let system: Vec<&str> = msgs
             .iter()
@@ -781,7 +1358,7 @@ impl LlmSummarizer {
             }
             if format == 0 {
                 body["output_config"] =
-                    json!({ "format": { "type": "json_schema", "schema": summary_schema() } });
+                    json!({ "format": { "type": "json_schema", "schema": schema } });
             }
             if fallback {
                 // If a safety check declines, the API retries on another model.
@@ -871,6 +1448,59 @@ pub fn summary_schema() -> Value {
                         "text": { "type": "string" }
                     },
                     "required": ["owner", "text"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["title", "summary", "decisions", "action_items"],
+        "additionalProperties": false
+    })
+}
+
+/// [`summary_schema`] with the short version on top ([`JSON_SHAPE_TLDR`]).
+pub fn summary_schema_tldr() -> Value {
+    with_tldr(summary_schema())
+}
+
+/// The schema with a required "tldr" string.
+fn with_tldr(mut v: Value) -> Value {
+    v["properties"]["tldr"] = json!({ "type": "string" });
+    if let Some(r) = v["required"].as_array_mut() {
+        r.push(json!("tldr"));
+    }
+    v
+}
+
+/// [`summary_schema`] with every point, decision and task an object with
+/// the transcript lines it comes from ([`JSON_SHAPE_CITED`]).
+pub fn summary_schema_cited() -> Value {
+    with_tldr(summary_schema_cited_points())
+}
+
+fn summary_schema_cited_points() -> Value {
+    let cites = json!({ "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "maxItems": 4 });
+    let point = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" }, "cites": cites },
+        "required": ["text", "cites"],
+        "additionalProperties": false
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" },
+            "summary": { "type": "array", "items": point },
+            "decisions": { "type": "array", "items": point },
+            "action_items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "owner": { "type": ["string", "null"] },
+                        "text": { "type": "string" },
+                        "cites": cites
+                    },
+                    "required": ["owner", "text", "cites"],
                     "additionalProperties": false
                 }
             }
@@ -1201,6 +1831,9 @@ fn summary_from_value(v: &Value) -> Result<MeetingSummary> {
         .and_then(value_to_text)
         .unwrap_or_default();
     let decisions = list_of_strings(get(v, &["decisions", "entscheidungen", "decision"]));
+    let tldr = get(v, &["tldr", "tl;dr", "tl_dr", "kurzfassung", "short"])
+        .and_then(value_to_text)
+        .unwrap_or_default();
     let action_items = match get(
         v,
         &[
@@ -1253,6 +1886,7 @@ fn summary_from_value(v: &Value) -> Result<MeetingSummary> {
     }
     Ok(MeetingSummary {
         title,
+        tldr,
         summary,
         decisions,
         action_items,
@@ -1274,6 +1908,7 @@ fn clean_title(t: &str) -> String {
 
 fn clean_summary(mut s: MeetingSummary, speakers: &[String]) -> MeetingSummary {
     s.title = clean_title(&s.title);
+    s.tldr = s.tldr.split_whitespace().collect::<Vec<_>>().join(" ");
     s.summary = s.summary.trim().to_string();
     let mut seen = std::collections::HashSet::new();
     s.decisions
@@ -1320,6 +1955,107 @@ fn clean_summary(mut s: MeetingSummary, speakers: &[String]) -> MeetingSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_prompt_is_todays_prompt() {
+        // The text the person sees, filled in, is exactly what Sokki sends
+        // without it, in every case the fields cover.
+        let speaker_sets: [Vec<String>; 3] = [
+            vec![],
+            vec!["Ich".into(), "Anna".into()],
+            vec!["Speaker 1".into(), "Speaker 2".into()],
+        ];
+        for lang in [Language::German, Language::English] {
+            for speakers in &speaker_sets {
+                for glossary in [vec![], vec!["Sokki".to_string(), "Nordwind".into()]] {
+                    for turns in [false, true] {
+                        let cfg = LlmConfig {
+                            glossary: glossary.clone(),
+                            speaker_turns: turns,
+                            ..LlmConfig::ollama("m")
+                        };
+                        let sokki = LlmSummarizer::new(cfg.clone()).system_prompt(
+                            lang,
+                            speakers,
+                            Mode::Final,
+                        );
+                        let shown =
+                            LlmSummarizer::new(cfg).render_prompt(DEFAULT_PROMPT, lang, speakers);
+                        assert_eq!(shown, sokki, "{lang:?} {speakers:?} {glossary:?} {turns}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn own_prompt_is_used_with_its_fields_filled_in() {
+        let cfg = LlmConfig {
+            prompt: "Schreib Notizen wie ein Pirat, in {{language}}.\n{{speakers}}\n{{glossary}}"
+                .into(),
+            glossary: vec!["Sokki".into()],
+            ..LlmConfig::ollama("m")
+        };
+        let p = LlmSummarizer::new(cfg).system_prompt(Language::German, &[], Mode::Final);
+        assert!(p.starts_with("Schreib Notizen wie ein Pirat, in German. Schreibe alles auf Deutsch.\n- Names and terms, correctly spelled: Sokki."), "{p}");
+        // No {{reply_shape}}: the shape goes at the end, so the reply parses.
+        assert!(p.ends_with(&format!(
+            "{JSON_SHAPE_CITED}\n\nReturn only the JSON object, no other text."
+        )));
+        // Parts of a long meeting keep Sokki's prompts.
+        let cfg = LlmConfig {
+            prompt: "Pirat".into(),
+            ..LlmConfig::ollama("m")
+        };
+        let map = LlmSummarizer::new(cfg).system_prompt(Language::German, &[], Mode::Map);
+        assert!(!map.contains("Pirat"));
+    }
+
+    #[test]
+    fn tldr_is_read_and_tidied() {
+        let s = parse_summary_json(
+            r#"{"title":"T","summary":[{"text":"a","cites":[1]}],"decisions":[],"action_items":[],"tldr":"Wir starten  im Januar.\nAnna schreibt dem Kunden."}"#,
+        )
+        .unwrap();
+        let s = clean_summary(s, &[]);
+        assert_eq!(s.tldr, "Wir starten im Januar. Anna schreibt dem Kunden.");
+        assert!(summary_schema_cited()["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tldr")));
+        assert!(!summary_schema()["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tldr")));
+    }
+
+    #[test]
+    fn combined_reply_maps_back_to_lines() {
+        let r = "```json\n{\"notes\": [{\"n\": 2, \"added\": [\"- Freitag 12 Uhr\"]}, {\"n\": 1, \"added\": [\"4.000 €\", \"1.500 € Anzeigen\"]}, {\"n\": 9, \"added\": [\"x\"]}]}\n```";
+        let got = parse_combined(r, 3).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                vec!["4.000 €".to_string(), "1.500 € Anzeigen".into()],
+                vec!["Freitag 12 Uhr".into()],
+                vec![]
+            ]
+        );
+        // A bare list in order, with "<think>" first.
+        let got = parse_combined(
+            "<think>hm</think>[{\"added\": [\"a\"]}, {\"added\": []}]",
+            2,
+        )
+        .unwrap();
+        assert_eq!(got, vec![vec!["a".to_string()], vec![]]);
+        assert!(parse_combined("Keine Ahnung.", 2).is_err());
+    }
+
+    #[test]
+    fn combine_prompt_keeps_lines_out_of_the_answer() {
+        let p = combine_prompt(Language::German);
+        assert!(p.contains("German") && p.contains("Do not repeat"));
+    }
 
     #[test]
     fn glossary_goes_into_every_prompt() {
@@ -1415,6 +2151,7 @@ mod tests {
     fn cleans_owners_and_duplicates() {
         let s = clean_summary(
             MeetingSummary {
+                tldr: String::new(),
                 title: " \"Planung.\" ".into(),
                 summary: "x".into(),
                 decisions: vec!["A".into(), "a".into(), " ".into()],
@@ -1558,6 +2295,59 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["output_config"]["format"]["type"], "json_schema");
         assert!(!second.to_ascii_lowercase().contains("anthropic-beta"));
+    }
+
+    #[test]
+    fn the_transcript_goes_in_as_numbered_speaker_turns() {
+        let seg = |start_s: f64, speaker: &str, text: &str| crate::Segment {
+            start_s,
+            end_s: start_s + 1.0,
+            track: crate::TrackKind::Mic,
+            speaker: speaker.into(),
+            text: text.into(),
+        };
+        let t = Transcript {
+            segments: vec![
+                seg(1.0, "Anna", "Hallo."),
+                seg(4.0, "Anna", "Kunde Nord will Dienstag."),
+                seg(9.0, "Ben", "Und Kunde Süd?"),
+                seg(12.0, "Ben", " "),
+                seg(65.0, "Ben", "Der kann erst Freitag."),
+                seg(70.0, "Anna", "Gut, ich schreibe beiden."),
+            ],
+        };
+        let summary = r#"{"title":"T","summary":[{"text":"a","cites":[1]}],"decisions":[],"action_items":[]}"#;
+        let ok = json!({"choices": [{"message": {"content": summary}}]}).to_string();
+        let (url, rx) = fake_server(vec![(200, ok.clone()), (200, ok)]);
+        let llm = LlmSummarizer::new(LlmConfig {
+            speaker_turns: true,
+            ..LlmConfig::openai_compatible(url.clone(), "m", None)
+        });
+        llm.summarize(&t).unwrap();
+        let req = rx.recv().unwrap();
+        let body: Value = serde_json::from_str(req.split_once("\n\n").unwrap().1).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            "Transcript:\n\n#1 [00:01] Anna: Hallo. Kunde Nord will Dienstag.\n\
+             #2 [00:09] Ben: Und Kunde Süd? Der kann erst Freitag.\n\
+             #3 [01:10] Anna: Gut, ich schreibe beiden."
+        );
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("one speaker's turn"));
+        // Off (every provider but the built-in model): one line per segment.
+        LlmSummarizer::new(LlmConfig::openai_compatible(url, "m", None))
+            .summarize(&t)
+            .unwrap();
+        let req = rx.recv().unwrap();
+        let body: Value = serde_json::from_str(req.split_once("\n\n").unwrap().1).unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("#2 [00:04] Anna: Kunde Nord"), "{user}");
+        assert!(!body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("one speaker's turn"));
     }
 
     #[test]

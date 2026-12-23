@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
@@ -13,6 +13,7 @@ import type {
 import { NoticeBadgeIcon } from "@/components/icons/NoticeBadgeIcon";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { noticeDisplay } from "@/lib/notices";
+import type { HoldState, HoldStatus } from "@/lib/hoverTimer";
 import type { ModelStateEvent } from "@/lib/types/events";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
@@ -22,7 +23,46 @@ type OverlayState =
   | "transcribing"
   | "processing"
   | "notice"
-  | "live_notice";
+  | "live_notice"
+  | "word";
+
+/** The dictionary pill (src-tauri/src/dictionary.rs): offer a typed word the
+ * Mac underlines, or show it added. */
+interface WordPill {
+  kind:
+    | "offer"
+    | "added"
+    | "kept"
+    | "abbrev"
+    | "typo"
+    | "typofix"
+    | "english"
+    | "english_set"
+    | "judged_fix"
+    | "judged_add"
+    | "judged_many";
+  word: string;
+  /** offer: Sokki's guess for the long form of a short word; abbrev: the
+   * long form just set; typo: the known word one letter away; typofix and
+   * english_set: what `word` is written as from now on; english: the British
+   * spelling (`word` the American one) */
+  long?: string | null;
+  /** english: the spelling typed more often ("american" | "british"), blue */
+  prefer?: string | null;
+  /** judged_many: how many typo fixes and new words one check learned */
+  fixes?: number;
+  words?: number;
+}
+
+/** How long the dictionary pill stays (WORD_HOLD in overlay.rs); its bar runs
+ * out in this time, stands still under the mouse and goes on from there. */
+const WORD_HOLD_MS = 5000;
+
+/** Adds the offered word while its pill shows (caught by Sokki's keyboard
+ * hook only then). */
+const ADD_WORD_KEYS = "⌃⌥W";
+/** Opens the offered word in the Wörterbuch to correct it first. */
+const EDIT_WORD_KEYS = "⌃⌥E";
 
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
@@ -80,6 +120,17 @@ const RecordingOverlay: React.FC = () => {
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [wordPill, setWordPill] = useState<WordPill | null>(null);
+  // "Abkürzung …" clicked on the offer: the pill shows short → long to save
+  const [choosingAbbrev, setChoosingAbbrev] = useState(false);
+  // the dictionary pill's time bar, as the app's clock says (overlay.rs
+  // `hold_then_hide`): stands still under the mouse, goes on when it leaves
+  const [wordTime, setWordTime] = useState<HoldState>({
+    held: false,
+    left_ms: WORD_HOLD_MS,
+    total_ms: WORD_HOLD_MS,
+    seq: 0,
+  });
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
@@ -98,6 +149,22 @@ const RecordingOverlay: React.FC = () => {
         clearTimeout(fadeTimerRef.current);
         setNotice(event.payload);
       });
+
+      const unlistenWord = await listen<WordPill>("overlay-word", (event) => {
+        clearTimeout(fadeTimerRef.current);
+        setWordPill(event.payload);
+        setChoosingAbbrev(false);
+        setWordTime((w) => ({
+          held: false,
+          left_ms: WORD_HOLD_MS,
+          total_ms: WORD_HOLD_MS,
+          seq: w.seq + 1,
+        }));
+      });
+
+      const unlistenHold = await listen<HoldStatus>("overlay-hold", (event) =>
+        setWordTime((w) => ({ ...event.payload, seq: w.seq + 1 })),
+      );
 
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
@@ -205,6 +272,8 @@ const RecordingOverlay: React.FC = () => {
 
       return () => {
         unlistenNotice();
+        unlistenWord();
+        unlistenHold();
         unlistenShow();
         unlistenHide();
         unlistenReady();
@@ -250,6 +319,12 @@ const RecordingOverlay: React.FC = () => {
   }, [session]);
 
   const shownNotice = notice && isNoticeState(state) ? notice : null;
+  // The card that holds (dictionary pill, notice) tells the app the mouse is
+  // on it while Sokki is in front; otherwise the app's own tracker does.
+  const holdHover = {
+    onMouseEnter: () => void commands.wordPillHover(true),
+    onMouseLeave: () => void commands.wordPillHover(false),
+  };
   const noticeTitle = shownNotice
     ? t(noticeDisplay(shownNotice.code).title)
     : "";
@@ -262,6 +337,35 @@ const RecordingOverlay: React.FC = () => {
       Math.ceil(probe.getBoundingClientRect().width) + NOTICE_PILL_CHROME,
     );
   }, [noticeTitle, isVisible]);
+
+  // The page gets no mouse moves while another app is in front, so the
+  // app shows the pointing hand (src-tauri/src/pointer.rs). Tell it where
+  // the clickable parts are, and the card that holds while the mouse is on
+  // it (the dictionary pill or a notice, `data-hold`). Polled, since the pill animates.
+  useEffect(() => {
+    let last = "";
+    const send = () => {
+      const rect = (el: Element) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height };
+      };
+      const click = isVisible
+        ? Array.from(
+            document.querySelectorAll("button:not(:disabled), [data-pointer]"),
+          ).map(rect)
+        : [];
+      const card = isVisible ? document.querySelector("[data-hold]") : null;
+      const hold = card ? rect(card) : null;
+      const next = JSON.stringify({ click, hold });
+      if (next === last) return;
+      last = next;
+      void commands.overlayPointerRegions(click, hold);
+    };
+    send();
+    if (!isVisible) return;
+    const timer = window.setInterval(send, 100);
+    return () => window.clearInterval(timer);
+  }, [isVisible]);
 
   if (!isVisible && !shownNotice) return null;
 
@@ -293,10 +397,14 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
-  const cancelBtn = (
+  // While recording the X discards; once the recording has stopped it only
+  // skips the processing, and the text goes in as transcribed (Robin,
+  // 2.12.2026). The backend decides (`skip_processing`); the label says it.
+  const cancelBtn = (working: boolean) => (
     <button
       className="sx"
-      aria-label="cancel"
+      aria-label={working ? t("overlay.skipProcessing") : t("overlay.discard")}
+      title={working ? t("overlay.skipProcessing") : t("overlay.discard")}
       onClick={() => commands.cancelOperation()}
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -320,7 +428,7 @@ const RecordingOverlay: React.FC = () => {
       {waveform}
       <div className="sbase-r">
         {showTimer && <span className="stimer">{fmtTime(elapsed)}</span>}
-        {showCancel && cancelBtn}
+        {showCancel && cancelBtn(false)}
       </div>
     </div>
   );
@@ -333,7 +441,7 @@ const RecordingOverlay: React.FC = () => {
         <span className="sspinner" />
       </div>
       <span className="swork-label">{label}</span>
-      <div className="sbase-r">{showCancel && cancelBtn}</div>
+      <div className="sbase-r">{showCancel && cancelBtn(true)}</div>
     </div>
   );
 
@@ -349,15 +457,23 @@ const RecordingOverlay: React.FC = () => {
     </span>
   );
   const noticeClass = shownNotice ? `cnotice level-${shownNotice.level}` : "";
+  // A notice with a fix (a missing permission) opens its settings pane on
+  // the click that dismisses it (docs/design/fix-in-place.md).
   const dismissNotice = shownNotice
-    ? () => commands.dismissOverlayNotice()
+    ? () => {
+        if (shownNotice.fix) void commands.runFix(shownNotice.fix);
+        void commands.dismissOverlayNotice();
+      }
     : undefined;
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
   const liveNotice = state === "live_notice" ? shownNotice : null;
   if (state === "streaming" || liveNotice) {
+    const cleaned = streamText.cleaned ?? "";
     const hasText =
-      streamText.committed.length > 0 || streamText.tentative.length > 0;
+      cleaned.length > 0 ||
+      streamText.committed.length > 0 ||
+      streamText.tentative.length > 0;
     const working = !liveNotice && phase === "working";
     // A notice keeps the transcript; with none, the panel explains the notice.
     const noticeText =
@@ -385,12 +501,15 @@ const RecordingOverlay: React.FC = () => {
             isVisible ? "" : "leaving"
           } ${noticeClass}`}
           style={liveNotice && !open ? { width: noticeWidth } : undefined}
+          data-pointer={liveNotice ? "" : undefined}
+          data-hold={liveNotice ? "" : undefined}
+          {...(liveNotice ? holdHover : {})}
           onClick={dismissNotice}
         >
           <div className="stext">
             <div className="stext-clip">
               <div
-                className={`stext-cap ${overflowing ? "overflowing" : ""}`}
+                className={`stext-cap ${overflowing ? "overflowing" : ""} ${streamText.cleanup ? "cleanup" : ""}`}
                 ref={capRef}
                 onScroll={handleStreamScroll}
               >
@@ -401,6 +520,10 @@ const RecordingOverlay: React.FC = () => {
                     </span>
                   )}
                   {noticeText && <span className="ndetail">{noticeText}</span>}
+                  {/* One text: what the dictation cleanup has finished, as
+                      paragraphs and lists, with the newest words appended
+                      raw right after it until their piece is cleaned. */}
+                  {cleaned && <span className="cleaned">{cleaned + " "}</span>}
                   <span className="committed">
                     {streamText.committed ? streamText.committed + " " : ""}
                   </span>
@@ -429,6 +552,241 @@ const RecordingOverlay: React.FC = () => {
     );
   }
 
+  // ---- Dictionary pill: a typed word the Mac underlines, offered for the
+  // Wörterbuch, or shown as added with an Undo. One click does it.
+  if (state === "word" && wordPill) {
+    const w = wordPill.word;
+    const long = wordPill.long ?? "";
+    const kind = wordPill.kind;
+    const choosing = kind === "offer" && choosingAbbrev && !!long;
+    const done = !["offer", "typo", "english"].includes(kind) && !choosing;
+    const comps = {
+      b: <b className="wword" />,
+      s: <span className="wshort" />,
+      x: <span className="wold" />,
+    };
+    const labelKey = choosing
+      ? "overlay.wordAbbrevPair"
+      : (
+          {
+            offer: "overlay.wordOffer",
+            kept: "overlay.wordKept",
+            abbrev: "overlay.wordAbbrevSet",
+            added: "overlay.wordAdded",
+            typo: "overlay.wordTypo",
+            typofix: "overlay.wordTypoFixed",
+            english: "overlay.wordEnglish",
+            english_set:
+              wordPill.prefer === "british"
+                ? "overlay.wordEnglishSetBritish"
+                : "overlay.wordEnglishSetAmerican",
+            judged_fix: "overlay.wordJudgedFix",
+            judged_add: "overlay.wordJudgedAdd",
+            judged_many: "overlay.wordJudgedMany",
+          } as const
+        )[kind];
+    // a small tag says which case it is (Robin, 30.11.2026)
+    const tag =
+      kind === "offer" && !choosing
+        ? { text: t("overlay.wordTagNew"), cls: "wtag new" }
+        : kind === "typo"
+          ? { text: t("overlay.wordTagTypo"), cls: "wtag typo" }
+          : kind === "english"
+            ? { text: t("overlay.wordTagEnglish"), cls: "wtag" }
+            : // what the language model decided (word_judge.rs)
+              kind === "judged_fix"
+              ? { text: t("sokki.vocabulary.judgedTypo"), cls: "wtag typo" }
+              : kind === "judged_add"
+                ? { text: t("sokki.vocabulary.judgedNew"), cls: "wtag new" }
+                : null;
+    const x = (onClick: () => void) => (
+      <button
+        className="sx"
+        aria-label={t("overlay.wordDecline")}
+        onClick={onClick}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M4 4 L12 12 M12 4 L4 12"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+      </button>
+    );
+    /** A button with its key chip and an optional small note ("known word"). */
+    const btn = (
+      text: string,
+      onClick: () => void,
+      opts: { go?: boolean; keys?: string; note?: string; aria?: string } = {},
+    ) => (
+      <button
+        className={`wbtn${opts.go ? " go" : ""}`}
+        onClick={onClick}
+        aria-keyshortcuts={opts.aria}
+      >
+        {text}
+        {opts.note && <span className="wnote">{opts.note}</span>}
+        {opts.keys && (
+          <kbd className="wkb" aria-hidden="true">
+            {opts.keys}
+          </kbd>
+        )}
+      </button>
+    );
+    const W = { keys: ADD_WORD_KEYS, aria: "Control+Alt+W" };
+    const E = { keys: EDIT_WORD_KEYS, aria: "Control+Alt+E" };
+    let buttons: React.ReactNode;
+    if (choosing) {
+      buttons = (
+        <>
+          {btn(
+            t("overlay.wordSave"),
+            () => commands.dictionaryMakeAbbreviation(w, long),
+            {
+              go: true,
+            },
+          )}
+          {x(() => setChoosingAbbrev(false))}
+        </>
+      );
+    } else if (kind === "offer") {
+      buttons = (
+        <>
+          {btn(t("overlay.wordAdd"), () => commands.dictionaryAddWord(w), {
+            go: true,
+            ...W,
+          })}
+          {btn(t("overlay.wordEdit"), () => commands.dictionaryEditWord(w), E)}
+          {long && btn(t("overlay.wordAbbrev"), () => setChoosingAbbrev(true))}
+          {x(() => commands.dictionaryDeclineWord(w))}
+        </>
+      );
+    } else if (kind === "typo") {
+      // the known word first and blue: Sokki fixes the typo from now on; the
+      // typed one: it is right, into the Wörterbuch
+      buttons = (
+        <>
+          {btn(long, () => commands.dictionaryFixTypo(w, long), {
+            go: true,
+            note: t("overlay.wordKnown"),
+            ...W,
+          })}
+          {btn(w, () => commands.dictionaryAddWord(w), {
+            note: t("overlay.wordAsTyped"),
+            ...E,
+          })}
+          {x(() => commands.dictionaryDeclineWord(w))}
+        </>
+      );
+    } else if (kind === "english") {
+      // American first (Robin: "many more americans"); blue the one typed more
+      const british = wordPill.prefer === "british";
+      const set = (c: "american" | "british" | "both") =>
+        commands.dictionarySetEnglish(c, w, long);
+      buttons = (
+        <>
+          {btn(t("overlay.wordAmerican"), () => set("american"), {
+            go: !british,
+            note: w,
+            ...(british ? E : W),
+          })}
+          {btn(t("overlay.wordBritish"), () => set("british"), {
+            go: british,
+            note: long,
+            ...(british ? W : E),
+          })}
+          {x(() => set("both"))}
+        </>
+      );
+    } else if (kind === "judged_fix") {
+      // learned by the word judge in the pause (Robin, 01.12.2026: "Dann kann
+      // der User das noch live revoken")
+      buttons = btn(t("overlay.wordUndo"), () =>
+        commands.wordJudgeUndoOnPill(w),
+      );
+    } else if (kind === "judged_add") {
+      buttons = (
+        <>
+          {btn(t("overlay.wordEdit"), () => commands.wordJudgeEdit(w))}
+          {btn(t("overlay.wordUndo"), () => commands.wordJudgeUndoOnPill(w))}
+        </>
+      );
+    } else if (kind === "judged_many") {
+      buttons = btn(t("overlay.wordShow"), () => commands.wordJudgeShow());
+    } else {
+      const undo =
+        kind === "abbrev"
+          ? () => commands.dictionaryRemoveAbbreviation(w)
+          : kind === "typofix"
+            ? () => commands.dictionaryRemoveTypoFix(w)
+            : kind === "english_set"
+              ? () => commands.dictionarySetEnglish(null, w, long)
+              : () => commands.dictionaryRemoveWord(w);
+      buttons = btn(t("overlay.wordUndo"), undo);
+    }
+    return (
+      <div
+        dir={direction}
+        className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
+      >
+        <div
+          className="scard compact cword"
+          data-testid="word-pill"
+          data-hold=""
+          {...holdHover}
+        >
+          <div className="sbase swordrow">
+            {done && (
+              <svg className="wcheck" viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  d="M3.5 8.5 L6.5 11.5 L12.5 4.5"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  fill="none"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+            <span className="wlabel">
+              {tag && <span className={tag.cls}>{tag.text}</span>}
+              <Trans
+                i18nKey={labelKey}
+                values={{
+                  word: w,
+                  long,
+                  count: (wordPill.fixes ?? 0) + (wordPill.words ?? 0),
+                }}
+                components={comps}
+              />
+            </span>
+            {buttons}
+          </div>
+          {/* how long the pill stays: runs out in WORD_HOLD, stands still
+              under the mouse, goes on from there when it leaves (Robin,
+              30.11.2026: "Hovering on disappearing boxes should always
+              freeze the timer") */}
+          <div className="wtime" aria-hidden="true">
+            <div
+              key={wordTime.seq}
+              data-testid="word-pill-time"
+              data-held={wordTime.held ? "" : undefined}
+              className={`wtime-left${wordTime.held ? " held" : ""}`}
+              style={
+                {
+                  "--wtime-from": wordTime.left_ms / wordTime.total_ms,
+                  animationDuration: `${wordTime.left_ms}ms`,
+                } as React.CSSProperties
+              }
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // ---- Minimal overlay: exactly one row at a time — waveform (recording), or a
   // spinner + label (transcribing / processing). Never both. The pill animates its
   // width between them; the cancel button is in both rows so it stays put.
@@ -445,6 +803,9 @@ const RecordingOverlay: React.FC = () => {
       <div
         className={`scard compact ${working && isVisible ? "cworking" : ""} ${noticeClass}`}
         style={shownNotice ? { width: noticeWidth } : undefined}
+        data-pointer={shownNotice ? "" : undefined}
+        data-hold={shownNotice ? "" : undefined}
+        {...(shownNotice ? holdHover : {})}
         onClick={dismissNotice}
       >
         {shownNotice

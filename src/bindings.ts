@@ -344,6 +344,62 @@ async updateCustomWords(words: string[]) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async journalStats() : Promise<Result<JournalStats, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("journal_stats") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async journalOpenFolder() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("journal_open_folder") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async journalDeleteAll() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("journal_delete_all") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeKeepWhatIWriteSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_keep_what_i_write_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async vocabularyForgetLearned(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("vocabulary_forget_learned", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async vocabularyForgetHeardAs(heard: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("vocabulary_forget_heard_as", { heard }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeLearnWordsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_learn_words_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Temporarily unregister all bindings while the user is recording a
  * shortcut in the UI. This avoids firing actions while keys are recorded.
@@ -518,6 +574,14 @@ async changeTranscribeGpuDevice(device: string | null) : Promise<Result<null, st
 async getAvailableAccelerators() : Promise<AvailableAccelerators> {
     return await TAURI_INVOKE("get_available_accelerators");
 },
+async machineProfile() : Promise<Result<MachineProfile, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("machine_profile") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Start key recording mode
  */
@@ -669,6 +733,15 @@ async initializeEnigo() : Promise<Result<null, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Whether this app runs in test mode (`SOKKI_TEST_MIC`, test_mic.rs). Its
+ * window stays hidden and it needs no permissions, so the page skips the
+ * permissions screen and shows the app, which a test can then drive (the
+ * recording pill's click, `SOKKI_TEST_PILL_CLICK_AT_S`).
+ */
+async testMode() : Promise<boolean> {
+    return await TAURI_INVOKE("test_mode");
 },
 /**
  * Initialize keyboard shortcuts.
@@ -836,8 +909,36 @@ async stopMeetingRecording() : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * A click on the recording pill: Sokki's window comes forward on the
+ * meeting's page (the one recording, else the newest).
+ */
+async openMeetingFromPill() : Promise<void> {
+    await TAURI_INVOKE("open_meeting_from_pill");
+},
+/**
+ * The page reports that it shows what `open-meeting` asked for: logs the
+ * time from the click to the page on screen, and what is on screen
+ * (`section`, the meeting `shown`), so a test can check it. Over 300 ms
+ * is slow (AGENTS.md, "Every action feels instant").
+ */
+async meetingPageShown(source: string, asked: string | null, section: string, shown: string | null, ms: number) : Promise<void> {
+    await TAURI_INVOKE("meeting_page_shown", { source, asked, section, shown, ms });
+},
 async isMeetingRecording() : Promise<boolean> {
     return await TAURI_INVOKE("is_meeting_recording");
+},
+/**
+ * Moves the running meeting to another microphone ("Sokki hears nothing"
+ * hint in the recording bar). `name` as `get_available_microphones` lists it.
+ */
+async switchMeetingMicrophone(name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("switch_meeting_microphone", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 },
 /**
  * Meetings, newest first.
@@ -849,6 +950,13 @@ async listMeetings() : Promise<Result<MeetingRecord[], string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * The last meetings that started by themselves (at most 3), newest first,
+ * with their titles, for Settings › Meetings.
+ */
+async autoMeetingRecent() : Promise<AutoStart[]> {
+    return await TAURI_INVOKE("auto_meeting_recent");
 },
 /**
  * The milestone card to show now, if any.
@@ -867,6 +975,28 @@ async getMilestone() : Promise<Result<Milestone | null, string>> {
 async closeMilestone(hours: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("close_milestone", { hours }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether the star card ("Enjoying Sokki?") shows now.
+ */
+async getStarAsk() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_star_ask") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Closes the star card for good: starred, "Not now" or its X.
+ */
+async closeStarAsk() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("close_star_ask") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -913,6 +1043,41 @@ async renewPhoneLinkCode() : Promise<Result<string, string>> {
 async removePairedPhone(id: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("remove_paired_phone", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether Slack is connected, for Settings › Meetings.
+ */
+async slackStatus() : Promise<SlackStatus> {
+    return await TAURI_INVOKE("slack_status");
+},
+/**
+ * Signs in with Slack in the browser; returns once the person allowed it
+ * (or after five minutes, or when cancelled).
+ */
+async slackConnect() : Promise<Result<SlackStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("slack_connect") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stops a running Slack sign-in.
+ */
+async slackCancelConnect() : Promise<void> {
+    await TAURI_INVOKE("slack_cancel_connect");
+},
+/**
+ * Forgets the Slack sign-in (and revokes it at Slack).
+ */
+async slackDisconnect() : Promise<Result<SlackStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("slack_disconnect") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -970,12 +1135,82 @@ async answerMessage(id: number, answer: string) : Promise<Result<null, string>> 
  * A setup screen was shown: counted on this Mac for "Help improve Sokki"
  * (`crate::usage`). Names other than setup's screens are ignored.
  */
+/**
+ * Whether the card "Sokki besser machen?" shows now (`crate::optin`).
+ */
+async optinDue() : Promise<boolean> {
+    return await TAURI_INVOKE("optin_due");
+},
+/**
+ * The card was shown: one of the at most two asks is used.
+ */
+async optinShown() : Promise<void> {
+    await TAURI_INVOKE("optin_shown");
+},
+/**
+ * The card's answer. "Yes" turns on "Send error reports" and "Share
+ * usage"; "No" changes nothing and stays on this Mac.
+ */
+async optinAnswer(yes: boolean) : Promise<void> {
+    await TAURI_INVOKE("optin_answer", { yes });
+},
+/**
+ * Whether setup asks (once, only if nothing was asked or turned on).
+ */
+async optinSetupDue() : Promise<boolean> {
+    return await TAURI_INVOKE("optin_setup_due");
+},
+/**
+ * Setup's answer; `None`: went on without answering (counts as no).
+ */
+async optinSetupAnswer(yes: boolean | null) : Promise<void> {
+    await TAURI_INVOKE("optin_setup_answer", { yes });
+},
+/**
+ * Whether to offer "Send this error to Sokki?": only with "Send error
+ * reports" off (with it on, the daily report carries the error) and a
+ * counter in this build.
+ */
+async errorReportOffer() : Promise<boolean> {
+    return await TAURI_INVOKE("error_report_offer");
+},
+/**
+ * Sends one report of this one error (or crash), because the user pressed
+ * "Send" on it: consent for this case only. `code` is the notice's code
+ * or "crash"; `detail` what the notice showed.
+ */
+async sendErrorReport(code: string, detail: string | null) : Promise<void> {
+    await TAURI_INVOKE("send_error_report", { code, detail });
+},
+/**
+ * A crash since the last start, offered once: "Sokki quit unexpectedly.
+ * Send the crash report?" Only when the offer applies (see
+ * [`error_report_offer`]); with "Send error reports" on, the daily report
+ * carries it.
+ */
+async crashReportOffer() : Promise<boolean> {
+    return await TAURI_INVOKE("crash_report_offer");
+},
 async usageSetupStep(step: string) : Promise<void> {
     await TAURI_INVOKE("usage_setup_step", { step });
 },
-async voiceDataSetChoices(improve: boolean, support: boolean, buyers: boolean) : Promise<Result<null, string>> {
+/**
+ * Test mode (`SOKKI_TEST_FIRST_RUN`): setup simulates macOS's permissions
+ * instead of asking for them, so a fresh install is tested without a
+ * permission window (`scripts/test-first-run.sh`).
+ */
+async testSimulatedPermissions() : Promise<boolean> {
+    return await TAURI_INVOKE("test_simulated_permissions");
+},
+/**
+ * The user's own switch for one choice on "Your data" ("Help improve
+ * Sokki", "Share all my recordings", "Ask me when there's a buyer"). There
+ * is no command that sets all three: only the switch the user touched
+ * changes.
+ */
+async voiceDataSetChoice(choice: Choice, on: boolean) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("voice_data_set_choices", { improve, support, buyers }) };
+    return { status: "ok", data: await TAURI_INVOKE("voice_data_set_choice", { choice, on }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1039,8 +1274,35 @@ async meetingPromptAnswer(answer: string) : Promise<Result<null, string>> {
 }
 },
 /**
- * Starts a meeting with its screen. Returns the meeting id. The error
- * "screen_not_allowed" means macOS was just asked for Screen Recording.
+ * A click in the meeting reminder (`meeting/reminder.rs`): "join",
+ * "record", "close" or "settings" for the row `key`. Off the main thread:
+ * starting the recording must never wait for the window.
+ */
+async meetingReminderAction(key: string, action: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_reminder_action", { key, action }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Mac calendar access for the reminder switch: "allowed",
+ * "not_determined", "denied", "restricted" or "write_only". `ask`: show
+ * macOS's prompt when never asked (after the person turned the switch on).
+ */
+async meetingCalendarAccess(ask: boolean) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_calendar_access", { ask }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Starts a meeting with its screen. Returns the meeting id. If the screen
+ * can't be recorded (not allowed yet, or any other failure), the meeting
+ * records without it: a meeting is never lost.
  * Stops with the meeting (the recording pill or `stop_meeting_recording`).
  */
 async startMeetingWithScreen() : Promise<Result<string, string>> {
@@ -1056,6 +1318,63 @@ async startMeetingWithScreen() : Promise<Result<string, string>> {
  */
 async screenPermission() : Promise<boolean> {
     return await TAURI_INVOKE("screen_permission");
+},
+/**
+ * The Screen Recording dialog that is up (Robin's pick B, 8.12.2026):
+ * Some(a meeting records), None when there is none. For a window that
+ * loaded after the "screen-permission-ask" event.
+ */
+async screenPermissionAsking() : Promise<boolean | null> {
+    return await TAURI_INVOKE("screen_permission_asking");
+},
+/**
+ * The dialog's answer: "allow" asks macOS, "later" asks nothing more.
+ */
+async screenPermissionAnswer(answer: string) : Promise<void> {
+    await TAURI_INVOKE("screen_permission_answer", { answer });
+},
+/**
+ * Setup showed its Screen Recording row: no launch asks for it again,
+ * whatever the answer (Robin 8.12.2026: "Ruhe geben").
+ */
+async screenPermissionOffered() : Promise<void> {
+    await TAURI_INVOKE("screen_permission_offered");
+},
+/**
+ * "Sokki isn't in the list": opens System Settings › Screen Recording and
+ * shows Sokki.app in the Finder, to add it with "+" or by dragging it in.
+ */
+async screenPermissionReveal() : Promise<void> {
+    await TAURI_INVOKE("screen_permission_reveal");
+},
+/**
+ * The recording pill's screen button: adds the screen to the meeting that
+ * records, or takes it out again (Robin's pick A, 7.12.2026). Returns
+ * whether the screen is in now. "screen_not_allowed": the meeting goes on
+ * without it, and Sokki's window comes forward with the dialog that offers
+ * to allow it, once per meeting (`video::ask_for_permission`).
+ */
+async toggleMeetingScreen() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("toggle_meeting_screen") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether the meeting that records has its screen in (or starting); None
+ * where the screen can't be recorded at all (the pill shows no button).
+ */
+async meetingScreenOn() : Promise<boolean | null> {
+    return await TAURI_INVOKE("meeting_screen_on");
+},
+/**
+ * What the screen video of the meeting that records shows, for the pill:
+ * macOS's picker is open, or what was chosen there.
+ */
+async meetingScreenChoice() : Promise<ScreenChoice> {
+    return await TAURI_INVOKE("meeting_screen_choice");
 },
 /**
  * Asks macOS for Screen Recording (its own prompt, or System Settings when
@@ -1125,6 +1444,46 @@ async getMeetingNote(id: string) : Promise<Result<MeetingNoteParts, string>> {
 }
 },
 /**
+ * What the person typed into the meeting's notes, as typed.
+ */
+async getMeetingNotes(id: string) : Promise<string> {
+    return await TAURI_INVOKE("get_meeting_notes", { id });
+},
+/**
+ * Saves the meeting's notes; called as the person types.
+ */
+/**
+ * "+ Notiz": a new, empty note without a recording. Returns its id.
+ */
+async newNote() : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("new_note") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Aufnahme starten" in a note: a meeting starts, the note's lines move
+ * into it. Off the main thread, like every start. Returns the meeting's id.
+ */
+async startMeetingFromNote(id: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_meeting_from_note", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setMeetingNotes(id: string, text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_meeting_notes", { id, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Saves the meeting's note as one web page (title, date, summary; no
  * transcript) that opens in any browser, then shows it in Finder.
  */
@@ -1144,6 +1503,42 @@ async saveMeetingPage(id: string, path: string, date: string) : Promise<Result<n
 async meetingMailPreview(id: string) : Promise<Result<MailPreview, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("meeting_mail_preview", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sends the notes of meeting `id` to these addresses only: people named
+ * after the notes went out.
+ */
+async meetingMailSendTo(id: string, emails: string[]) : Promise<Result<Mailed, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_mail_send_to", { id, emails }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Nicht senden": the meeting's automatic mail, waiting to go out, doesn't.
+ */
+async meetingMailHold(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_mail_hold", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Doch an …": the user confirms guessed names the notes mail held back;
+ * they get the notes with the waiting mail, or at once after it went or
+ * with `send_now`.
+ */
+async meetingMailRelease(id: string, names: string[], sendNow: boolean) : Promise<Result<Mailed | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_mail_release", { id, names, sendNow }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1194,6 +1589,36 @@ async gmailConnect() : Promise<Result<string, string>> {
 async gmailDisconnect() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("gmail_disconnect") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Google Calendar for Settings › Meetings: offered at all, and the
+ * connected accounts with their last read.
+ */
+async googleCalendarStatus() : Promise<GoogleCalendarStatus> {
+    return await TAURI_INVOKE("google_calendar_status");
+},
+/**
+ * Opens Google's consent page (calendar, read only) and waits for the
+ * answer, up to 5 minutes. Returns the connected address.
+ */
+async googleCalendarConnect() : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("google_calendar_connect") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Revokes the account's calendar access at Google and forgets it.
+ */
+async googleCalendarDisconnect(email: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("google_calendar_disconnect", { email }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1251,6 +1676,28 @@ async reprocessMeeting(id: string) : Promise<Result<null, string>> {
 }
 },
 /**
+ * "Neu zusammenfassen": writes the summary again. Returns at once.
+ */
+async rewriteMeetingSummary(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rewrite_meeting_summary", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Vorherige zurück": the summary from before the last rewrite.
+ */
+async restoreMeetingSummary(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restore_meeting_summary", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Adds the missing summary to a done meeting's note, from the note itself
  * (works after the audio is deleted). Starts Ollama first if it isn't
  * running. The card follows through `emit_changed`.
@@ -1264,6 +1711,26 @@ async summarizeMeeting(id: string) : Promise<Result<null, string>> {
 }
 },
 /**
+ * Writes a waiting summary now with the person's signed-in CLI
+ * ("claude_cli", "codex_cli" or "copilot_cli"), once, leaving the chosen model as it is:
+ * the meeting card's way out while the model on this Mac waits.
+ */
+async summarizeMeetingWith(id: string, provider: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("summarize_meeting_with", { id, provider }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Why waiting summaries haven't come yet (memory, or the model not ready),
+ * for the meeting card.
+ */
+async summaryWait() : Promise<SummaryWait> {
+    return await TAURI_INVOKE("summary_wait");
+},
+/**
  * Whether `code` is a valid supporter code (at least €20 paid), so the
  * settings can unlock the Sokki line's switch. Processing checks the
  * stored code again on its own.
@@ -1272,10 +1739,91 @@ async isSupporterCode(code: string) : Promise<boolean> {
     return await TAURI_INVOKE("is_supporter_code", { code });
 },
 /**
+ * Where "Join us on Slack" leads. With a Community or Patron code in the
+ * settings: Sokki Slack's join link, which sokki.org hands out only for such
+ * a code (the link is never in the app). Otherwise `Err("not_community")`,
+ * and the sidebar opens the sponsor page instead.
+ */
+async supporterSlackUrl() : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("supporter_slack_url") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async feedbackState() : Promise<FeedbackState> {
+    return await TAURI_INVOKE("feedback_state");
+},
+/**
+ * Starts gathering; returns at once. A run already going is replaced.
+ */
+async feedbackStart(kind: string, text: string) : Promise<FeedbackState> {
+    return await TAURI_INVOKE("feedback_start", { kind, text });
+},
+/**
+ * Back to nothing: the window was closed with "Nicht senden", or after
+ * "sent". A run still gathering stops having a say.
+ */
+async feedbackReset() : Promise<void> {
+    await TAURI_INVOKE("feedback_reset");
+},
+/**
+ * Sends what the person left in. Returns the report's number at Sokki.
+ */
+async feedbackSend(text: string, report: FeedbackReport | null, parts: FeedbackPart[]) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("feedback_send", { text, report, parts }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Puts a bounty of `euros` on the ticket just sent: opens sokki.org's page
+ * for paying it and waits, in the background, for the payment to arrive.
+ */
+async feedbackBountyStart(euros: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("feedback_bounty_start", { euros }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens the bounty's page again (closed by mistake, or a second try).
+ */
+async feedbackBountyReopen() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("feedback_bounty_reopen") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Where the feedback sheet and the sidebar send someone who wants to
+ * support Sokki. `source` says where from (`?s=`, counted on sokki.org);
+ * a bounty credit rides in the fragment, so its amount comes off the
+ * tier prices there.
+ */
+async sponsorUrl(source: string) : Promise<string> {
+    return await TAURI_INVOKE("sponsor_url", { source });
+},
+/**
  * The Sokki line as it will stand under the next summary, for the
  * settings preview: German or English (`german`), and without "local,
  * free" when a cloud model writes the summary.
  */
+/**
+ * Sokki's own line for the meeting chat, German or English (`german`):
+ * what the settings show when the user wrote none
+ * (`meeting/chat_notice.rs`).
+ */
+async chatNoticeDefaultLine(german: boolean) : Promise<string> {
+    return await TAURI_INVOKE("chat_notice_default_line", { german });
+},
 async sokkiLine(german: boolean) : Promise<string> {
     return await TAURI_INVOKE("sokki_line", { german });
 },
@@ -1305,6 +1853,73 @@ async setMeetingSettings(settings: MeetingSettings) : Promise<Result<null, strin
 async meetingLlmStatus(probe: boolean) : Promise<Result<LlmStatus, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("meeting_llm_status", { probe }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The coding CLIs installed here, each with its login state. About a
+ * second per CLI, off the main thread.
+ */
+async findLlmClis() : Promise<Result<FoundLlmCli[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("find_llm_clis") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Claude Code's logins on this Mac: `~/.claude`, T3 Code's Claude
+ * instances and `meetings.cli_claude_config_dirs`. About a second, off the
+ * main thread; spends no tokens.
+ */
+async claudeLogins() : Promise<Result<ClaudeLogin[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("claude_logins") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens Terminal with the CLI's own sign-in (`claude auth login`,
+ * `codex login`): the person signs in through the vendor's flow; Sokki
+ * never sees the login. The one window this opens is the click's result.
+ */
+async openCliLogin(provider: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_cli_login", { provider }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sets up Claude Code or Codex for the person in one click: installs it
+ * with the vendor's own installer if it isn't here, then runs its own
+ * sign-in (the browser opens; Sokki never sees the login). Reports each
+ * step as `llm-cli-setup`; returns the CLI as found afterwards. With
+ * `use_model` ("sonnet", "" for the CLI's default), the notes use it once
+ * it is signed in.
+ */
+async setUpLlmCli(provider: string, useModel: string | null) : Promise<Result<FoundLlmCli, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_up_llm_cli", { provider, useModel }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Forgets the CLI's used-up usage limit, so the next job asks it again
+ * instead of waiting for the reset ("Try now" in Settings › Models).
+ * The limit's notice goes too; a limit that still holds raises it anew.
+ */
+async retryCliNow() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("retry_cli_now") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1358,6 +1973,29 @@ async changeDictationCleanupSetting(enabled: boolean) : Promise<Result<null, str
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Claude Code cleans dictations instead of the built-in model (or not).
+ */
+async changeDictationCleanupCliSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_dictation_cleanup_cli_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Claude's model for the dictation cleanup: "sonnet" or "haiku" ("" for
+ * [`DEFAULT_CLI_MODEL`]).
+ */
+async changeDictationCleanupCliModelSetting(model: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_dictation_cleanup_cli_model_setting", { model }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeAutocorrectSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_autocorrect_setting", { enabled }) };
@@ -1365,6 +2003,239 @@ async changeAutocorrectSetting(enabled: boolean) : Promise<Result<null, string>>
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async changeAutocorrectAddWordsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_autocorrect_add_words_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's button: add the offered word.
+ */
+async dictionaryAddWord(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_add_word", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's Undo: take the word out again.
+ */
+async dictionaryRemoveWord(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_remove_word", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's X: never offer this word again.
+ */
+/**
+ * The pill's "Sichern": `short` is written out as `long` from now on.
+ */
+async dictionaryMakeAbbreviation(short: string, long: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_make_abbreviation", { short, long }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's Undo after "Sichern": no abbreviation.
+ */
+async dictionaryRemoveAbbreviation(short: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_remove_abbreviation", { short }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Wörterbuch page's list of abbreviations, saved whole. Short forms leave the word list.
+ */
+async dictionarySetAbbreviations(list: Abbreviation[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_set_abbreviations", { list }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sokki's guess for the long form of `short`.
+ */
+async dictionaryAbbreviationGuess(short: string) : Promise<string | null> {
+    return await TAURI_INVOKE("dictionary_abbreviation_guess", { short });
+},
+/**
+ * The pill's American / British button. `choice` "american", "british" or "both"; `us` and
+ * `gb` the pair it showed.
+ */
+async dictionarySetEnglish(choice: EnglishSpelling | null, us: string, gb: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_set_english", { choice, us, gb }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Wörterbuch page's "English spelling" switch (no pill).
+ */
+async changeEnglishSpellingSetting(value: EnglishSpelling | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_english_spelling_setting", { value }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's known word (click): fix this typo from now on.
+ */
+async dictionaryFixTypo(typed: string, fix: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_fix_typo", { typed, fix }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Wörterbuch page's "Fix from now on" on a repeated typo.
+ */
+async dictionaryAddTypoFix(typed: string, fix: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_add_typo_fix", { typed, fix }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Undo on the pill, or ✕ on the Wörterbuch page: `typed` is left as typed again.
+ */
+async dictionaryRemoveTypoFix(typed: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_remove_typo_fix", { typed }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The Wörterbuch page's "Typos you repeat".
+ */
+async dictionaryRepeatedTypos() : Promise<RepeatedTypo[]> {
+    return await TAURI_INVOKE("dictionary_repeated_typos");
+},
+/**
+ * What Sokki learned, newest first, for the Wörterbuch page.
+ */
+async wordJudgeLearned() : Promise<Judged[]> {
+    return await TAURI_INVOKE("word_judge_learned");
+},
+/**
+ * Undo on the Wörterbuch page: the rule goes. A typo fix taken back means the word was
+ * right: it goes into the Wörterbuch. A new word taken back is never learned again.
+ */
+async wordJudgeUndo(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("word_judge_undo", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's Undo: as on the Wörterbuch page, and the pill goes.
+ */
+async wordJudgeUndoOnPill(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("word_judge_undo_on_pill", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's "Bearbeiten" on a new word: it leaves the Wörterbuch (not declined), and the
+ * Wörterbuch page opens with it in its field, to write it right and add it again.
+ */
+async wordJudgeEdit(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("word_judge_edit", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The pill's "Zeigen" after a check that learned several: the Wörterbuch page, with the list.
+ */
+async wordJudgeShow() : Promise<void> {
+    await TAURI_INVOKE("word_judge_show");
+},
+/**
+ * The common short forms the Wörterbuch page suggests.
+ */
+async dictionaryAbbreviationSuggestions() : Promise<Abbreviation[]> {
+    return await TAURI_INVOKE("dictionary_abbreviation_suggestions");
+},
+/**
+ * The text replacements set in macOS whose shortcut is one word.
+ */
+async macosTextReplacements() : Promise<Abbreviation[]> {
+    return await TAURI_INVOKE("macos_text_replacements");
+},
+/**
+ * The pill's "Bearbeiten …": correct the word in the Wörterbuch before adding it.
+ */
+async dictionaryEditWord(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_edit_word", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async dictionaryDeclineWord(word: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictionary_decline_word", { word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The mouse went over the dictionary pill (it stays) or left it (it fades
+ * [`WORD_HOLD`] later).
+ */
+async wordPillHover(over: boolean) : Promise<void> {
+    await TAURI_INVOKE("word_pill_hover", { over });
+},
+/**
+ * The overlay page sends where its buttons (and a notice to dismiss) and
+ * the dictionary pill's card are, whenever that changes; empty once hidden.
+ */
+async overlayPointerRegions(click: Rect[], hold: Rect | null) : Promise<void> {
+    await TAURI_INVOKE("overlay_pointer_regions", { click, hold });
+},
+/**
+ * The page of a floating window sends its buttons and rows whenever they
+ * change (`src/meeting-prompt/main.tsx`).
+ */
+async pointerAreas(click: Rect[], rows: Rect[]) : Promise<void> {
+    await TAURI_INVOKE("pointer_areas", { click, rows });
 },
 /**
  * Memory, the built-in summary model's state, and its download, for
@@ -1402,11 +2273,103 @@ async stopSampleMeeting() : Promise<Result<null, string>> {
 }
 },
 /**
- * What the running meeting's live transcript has heard so far, in order.
- * Empty when nothing records.
+ * What meeting `id`'s live transcript has heard so far, in order. Empty
+ * unless `id` is the meeting recording now.
  */
-async meetingLiveTranscript() : Promise<LiveLine[]> {
-    return await TAURI_INVOKE("meeting_live_transcript");
+async meetingLiveTranscript(id: string) : Promise<LiveLine[]> {
+    return await TAURI_INVOKE("meeting_live_transcript", { id });
+},
+/**
+ * The transcript of a meeting still being processed: the live text right
+ * after the stop, the real one once transcription is done
+ * (`meeting/early.rs`). None when there is none (yet).
+ */
+async meetingEarlyTranscript(id: string) : Promise<EarlyTranscript | null> {
+    return await TAURI_INVOKE("meeting_early_transcript", { id });
+},
+/**
+ * "Doch senden" / "Senden": the notes go out once they're done, also while
+ * the meeting is still being processed.
+ */
+async meetingMailSendLater(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_mail_send_later", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Where a word stands in this meeting and in the others, for the
+ * correction card.
+ */
+async meetingWordPlaces(id: string, word: string) : Promise<Result<WordPlaces, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_word_places", { id, word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Writes a misheard word right in this meeting (and the ones asked for),
+ * and teaches it to the Wörterbuch.
+ */
+async fixMeetingWord(fix: FixWord) : Promise<Result<FixedWord, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("fix_meeting_word", { fix }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Where a word stands in one dictation, for the correction card.
+ */
+async dictationWordPlaces(id: number, word: string) : Promise<Result<WordPlaces, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dictation_word_places", { id, word }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Writes a misheard word right in a dictation and teaches it to the
+ * Wörterbuch. Undo with [`undo_fix_meeting_word`].
+ */
+async fixDictationWord(fix: FixDictationWord) : Promise<Result<FixedWord, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("fix_dictation_word", { fix }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Takes a word correction back. `true`: a dictation changed since the fix
+ * kept its text, only the rule was taken back.
+ */
+async undoFixMeetingWord(undo: number) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("undo_fix_meeting_word", { undo }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Takes back a name the summary's model corrected (`index` in the
+ * meeting's `name_fixes`; None: all), or makes it again (`undo` false).
+ * Returns the meeting's fixes as they are now.
+ */
+async setNameFixUndone(id: string, index: number | null, undo: boolean) : Promise<Result<NameFixRecord[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_name_fix_undone", { id, index, undo }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 },
 /**
  * Renames a speaker of a processed meeting in its note. With `remember`,
@@ -1451,6 +2414,756 @@ async listVoiceProfiles() : Promise<Result<string[], string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Every voice across meetings, for the Sprecher page.
+ */
+async listVoices() : Promise<Result<VoicesPage, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_voices") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Names Sokki proposes for the unnamed speakers of a meeting.
+ */
+async meetingSpeakerProposals(id: string) : Promise<Result<SpeakerProposal[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_speaker_proposals", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whom Sokki may ask, once all speakers of a meeting are named, whether
+ * it may keep their voice.
+ */
+async meetingVoiceOffer(id: string) : Promise<Result<string[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_voice_offer", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The voice question of a meeting was answered ("Merken" or "Nicht jetzt").
+ */
+async voiceOfferDone(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("voice_offer_done", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Gives speakers of one or more meetings a name. With `consent`, the
+ * person agreed and Sokki keeps their voice. Returns how many meetings
+ * changed.
+ */
+async nameVoice(members: VoiceMember[], name: string, emails: string[], consent: boolean) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("name_voice", { members, name, emails, consent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Before a speaker is given to someone Sokki knows: checks the speaker's
+ * voice against that person and every other known voice, and adds it to
+ * the person's profile only when it can't be mistaken for anyone else.
+ */
+async learnVoiceSample(id: string, speaker: string, name: string) : Promise<Result<VoiceSampleCheck, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("learn_voice_sample", { id, speaker, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Undoes the last naming of `speaker` as `name` in meeting `id`: the note
+ * and the speakers as they were, and the voice sample it added.
+ */
+async undoNaming(id: string, speaker: string, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("undo_naming", { id, speaker, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Someone who was in meeting `id` but said nothing is added to it by hand,
+ * with their addresses when given: in the note's participants and the
+ * notes mail, not a speaker (`meeting/present.rs`).
+ */
+async addMeetingPerson(id: string, name: string, emails: string[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("add_meeting_person", { id, name, emails }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Takes someone added by hand out of meeting `id` again.
+ */
+async removeMeetingPerson(id: string, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_meeting_person", { id, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Meeting `id`'s invitees who are neither a speaker nor added yet, to
+ * suggest when adding someone.
+ */
+async meetingInvited(id: string) : Promise<Invited[]> {
+    return await TAURI_INVOKE("meeting_invited", { id });
+},
+/**
+ * Speaker `speaker` of meeting `id` is no person (the call's echo, noise):
+ * their lines leave the transcript. Returns how many went; `undo_naming`
+ * puts them back.
+ */
+async notASpeaker(id: string, speaker: string) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("not_a_speaker", { id, speaker }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * How each speaker of meeting `id` got its name: a guessed name shows as
+ * one on its chip.
+ */
+async meetingSpeakerNaming(id: string) : Promise<Result<SpeakerNaming[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_speaker_naming", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Stimmt": the name Sokki guessed for `speaker` is right.
+ */
+async confirmMeetingSpeaker(id: string, speaker: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("confirm_meeting_speaker", { id, speaker }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Das war jemand anderes": `speaker` of meeting `id` was `to`, in this
+ * meeting only. Returns the other meetings with the same wrong guess.
+ */
+async reassignSpeaker(id: string, speaker: string, to: string, emails: string[]) : Promise<Result<Reassigned, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reassign_speaker", { id, speaker, to, emails }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The same correction in the other meetings the user ticked. Returns the
+ * meetings that changed.
+ */
+async reassignSpeakerElsewhere(members: VoiceMember[], to: string) : Promise<Result<string[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reassign_speaker_elsewhere", { members, to }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Rückgängig" after a correction: every meeting in `ids` as before.
+ */
+async undoSpeakerCorrection(ids: string[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("undo_speaker_correction", { ids }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Sprecher bearbeiten" with a new name: the person is renamed in every
+ * meeting. Returns how many meetings changed.
+ */
+async renamePerson(from: string, to: string) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_person", { from, to }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Stimme merken" off: Sokki forgets the person's voice.
+ */
+async forgetPersonVoice(name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("forget_person_voice", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A person's email addresses (empty when Sokki knows none).
+ */
+async personEmails(name: string) : Promise<string[]> {
+    return await TAURI_INVOKE("person_emails", { name });
+},
+/**
+ * Sets a person's email addresses.
+ */
+async setPersonEmails(name: string, emails: string[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_person_emails", { name, emails }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether `name` is opted out of receiving meeting summaries by mail.
+ */
+async personMailOptOut(name: string) : Promise<boolean> {
+    return await TAURI_INVOKE("person_mail_opt_out", { name });
+},
+/**
+ * A person's tags (automatic, their own, their domain's).
+ */
+async personTags(name: string) : Promise<PersonTagInfo[]> {
+    return await TAURI_INVOKE("person_tags", { name });
+},
+/**
+ * Every tag in use, most used first.
+ */
+async knownTags() : Promise<KnownTag[]> {
+    return await TAURI_INVOKE("known_tags");
+},
+/**
+ * Sets the tags the user gave a person; asks about their domain for a new one.
+ */
+async setPersonTags(name: string, tags: string[]) : Promise<Result<TagChange, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_person_tags", { name, tags }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The answer to "`tag` for everyone @`domain`?".
+ */
+async answerDomainTag(domain: string, tag: string, yes: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("answer_domain_tag", { domain, tag, yes }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Takes a tag off a whole domain.
+ */
+async removeDomainTag(domain: string, tag: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_domain_tag", { domain, tag }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sets whether `name` is opted out of receiving meeting summaries by mail.
+ */
+async setPersonMailOptOut(name: string, noMail: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_person_mail_opt_out", { name, noMail }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A few seconds of a speaker, as a WAV data URL.
+ */
+async speakerClip(id: string, speaker: string, startS: number | null) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("speaker_clip", { id, speaker, startS }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The meeting from `start_s` to `end_s`, all tracks mixed, as a WAV data
+ * URL ("listen" on a summary point's quote).
+ */
+async meetingClip(id: string, startS: number, endS: number) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("meeting_clip", { id, startS, endS }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens the space at its folder and lists it.
+ */
+async notesSpaceOpen() : Promise<Result<NotesSpace, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_open") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Points the space at another folder ("Ordner wählen …").
+ */
+async notesSpaceSetRoot(path: string) : Promise<Result<NotesSpace, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_set_root", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The folder's tree, folders first.
+ */
+async notesSpaceList() : Promise<Result<Entry[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_list") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesSpaceRead(path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_read", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Saves a note as it is typed.
+ */
+async notesSpaceWrite(path: string, text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_write", { path, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesSpaceCreateNote(folder: string, name: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_create_note", { folder, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesSpaceCreateFolder(parent: string, name: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_create_folder", { parent, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Renames a note or folder; returns its new path.
+ */
+async notesSpaceRename(path: string, name: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_rename", { path, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Moves a note or folder into `folder` (`""`: the top); returns its new
+ * path.
+ */
+async notesSpaceMove(path: string, folder: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_move", { path, folder }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Moves a note or folder to the folder's `.trash`.
+ */
+async notesSpaceDelete(path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_delete", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * ⌘K in the space: notes by name, then lines with the words.
+ */
+async notesSpaceSearch(query: string, limit: number | null) : Promise<Result<Hit[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_search", { query, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Where `[[target]]` in the note `from` leads; `None` when no note has
+ * that name.
+ */
+async notesSpaceResolveLink(target: string, from: string) : Promise<Result<string | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_resolve_link", { target, from }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Shows a note or folder in Finder.
+ */
+async notesSpaceReveal(path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_space_reveal", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async searchPassages(queryText: string, kinds: string[], sinceMs: number | null, untilMs: number | null, person: string | null, limit: number | null) : Promise<Result<Passages, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_passages", { queryText, kinds, sinceMs, untilMs, person, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async searchThread(queryText: string, sinceMs: number | null, untilMs: number | null, person: string | null) : Promise<Result<Thread, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_thread", { queryText, sinceMs, untilMs, person }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async searchPeople() : Promise<Result<PersonOption[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_people") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Loads the embedding model now (the Search page opened), so the first
+ * question is searched by meaning too.
+ */
+async searchWarm() : Promise<void> {
+    await TAURI_INVOKE("search_warm");
+},
+/**
+ * Whether the coach is on, for the Coach page.
+ */
+async coachState() : Promise<CoachState> {
+    return await TAURI_INVOKE("coach_state");
+},
+/**
+ * One of the person's pages. Starts the pages that are due in the
+ * background; never waits for them.
+ */
+async coachProfile(kind: ProfileKind) : Promise<Result<CoachProfilePage, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_profile", { kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Neu schreiben": writes the page anew in the background; returns at once.
+ */
+async coachProfileRewrite(kind: ProfileKind) : Promise<Result<CoachProfilePage, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_profile_rewrite", { kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sokki's own prompt for a page, shown in Einstellungen › Coach when the
+ * person has none of their own.
+ */
+async coachDefaultPrompt(kind: ProfileKind) : Promise<string> {
+    return await TAURI_INVOKE("coach_default_prompt", { kind });
+},
+/**
+ * A page's "read more" link, clicked: opens it in the browser when it goes
+ * to Wikipedia or one of the official sites; refuses anything else.
+ */
+async coachOpenLink(url: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_open_link", { url }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A page's "Claude" or "ChatGPT" chip, clicked: a new chat with the
+ * card's question in its box.
+ */
+async coachAsk(chat: string, question: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_ask", { chat, question }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sokki's own prompt for meeting notes, shown in the settings when the
+ * person has none of their own (`meetings.summary_prompt` empty).
+ */
+async summaryDefaultPrompt() : Promise<string> {
+    return await TAURI_INVOKE("summary_default_prompt");
+},
+/**
+ * Everything the page shows.
+ */
+async workflowsView() : Promise<Result<WorkflowsView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_view") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Switches one of the person's hooks on or off in hooks.toml.
+ */
+async workflowsSetHook(name: string, on: boolean) : Promise<Result<WorkflowsView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_set_hook", { name, on }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Verlauf" in a workflow's panel: its last runs, newest first. `name`
+ * is the hook's name (`sokki-tasks` for Sokki's own).
+ */
+async workflowsRuns(name: string) : Promise<Result<RunRow[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_runs", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Opens a run's log ("Protokoll" in the panel's "Verlauf"): run `run` of
+ * workflow `name`, or its last run.
+ */
+async workflowsOpenLog(name: string, run: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_open_log", { name, run }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Aufgaben abarbeiten lassen" on or off, with `agent` ("claude", "codex").
+ */
+async workflowsSetTasks(on: boolean, agent: string) : Promise<Result<WorkflowsView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_set_tasks", { on, agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * What happens to a prepared item: "send" (a mail: Sokki sends it),
+ * "open" (a file: opened, stays waiting), "done", "drop".
+ */
+async workflowsMeeting(meetingId: string) : Promise<Result<MeetingRun | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_meeting", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async workflowsContinue(meetingId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_continue", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async workflowsRemoveHook(name: string) : Promise<Result<[WorkflowsView, string], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_remove_hook", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async workflowsRestoreHook(entry: string) : Promise<Result<WorkflowsView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_restore_hook", { entry }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async workflowsItem(meetingId: string, itemId: string, action: string) : Promise<Result<WorkflowsView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_item", { meetingId, itemId, action }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One turn of "Neuer Workflow": the agent writes or changes one hook
+ * (switched off) and tests it. `about`: the workflow whose panel the chat
+ * is in (its hook: `sokki-tasks` or an own hook's name); None: a new one.
+ */
+async workflowsChat(messages: ChatMsg[], agent: string, about: string | null) : Promise<Result<ChatReply, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_chat", { messages, agent, about }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Puts Sokki's skill where the person's AI tools look for skills
+ * (Claude Code: ~/.claude/skills, Codex: ~/.codex/skills), so they know
+ * the `sokki` command and how to write hooks. Returns where it went.
+ */
+async aiPrograms() : Promise<Result<AiPrograms, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ai_programs") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Connects (or disconnects) the given programs: Sokki writes their settings.
+ * An error names each program it couldn't change; the others are changed.
+ */
+async aiProgramsSet(ids: string[], on: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ai_programs_set", { ids, on }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Quits the Claude app and opens it again, so it reads its settings anew.
+ * Only on the person's click. Claude may ask before it quits; if it doesn't
+ * go, nothing else happens.
+ */
+async aiProgramsReopenClaude() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ai_programs_reopen_claude") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async workflowsInstallSkill() : Promise<Result<string[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workflows_install_skill") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Every task from every meeting, newest meeting first.
+ */
+async tasksList() : Promise<Result<TaskRow[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("tasks_list") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Ticks (`done`) or unticks a task in its meeting's note.
+ */
+async taskSetDone(meetingId: string, text: string, done: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("task_set_done", { meetingId, text, done }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * "Erledigen lassen": hands this one task to the person's Claude Code or
+ * Codex (`agent`), the same run as "Neue Aufgaben" after a meeting
+ * (`sokki workflow tasks`), and returns at once. What it prepares joins
+ * what already waits for the meeting; [`TaskHandOffDone`] says when it
+ * ended.
+ */
+async taskHandOff(meetingId: string, text: string, agent: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("task_hand_off", { meetingId, text, agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Counts a use of the Aufgaben page for "Help improve Sokki"
+ * (`crate::usage`): "opened", "clean_slate", "turned_off", "new_nothing",
+ * "new_claude", "new_codex". Other names are ignored. Ticking and handing
+ * over are counted where they happen.
+ */
+async tasksCount(what: string) : Promise<void> {
+    await TAURI_INVOKE("tasks_count", { what });
 },
 async deleteVoiceProfile(name: string) : Promise<Result<null, string>> {
     try {
@@ -1705,6 +3418,18 @@ async dismissNotice(source: NoticeSource, code: NoticeCode) : Promise<void> {
  */
 async dismissOverlayNotice() : Promise<void> {
     await TAURI_INVOKE("dismiss_overlay_notice");
+},
+/**
+ * The button of a notice, of a line on a note, or of the row top right.
+ * Waits for the sign-in, up to 5 minutes.
+ */
+async runFix(fix: Fix) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("run_fix", { fix }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1712,6 +3437,7 @@ async dismissOverlayNotice() : Promise<void> {
 
 
 export const events = __makeEvents__<{
+coachChanged: CoachChanged,
 historyUpdatePayload: HistoryUpdatePayload,
 meetingChanged: MeetingChanged,
 noticesChanged: NoticesChanged,
@@ -1722,6 +3448,7 @@ transcriptionCompleteEvent: TranscriptionCompleteEvent,
 transcriptionJob: TranscriptionJob,
 videoChanged: VideoChanged
 }>({
+coachChanged: "coach-changed",
 historyUpdatePayload: "history-update-payload",
 meetingChanged: "meeting-changed",
 noticesChanged: "notices-changed",
@@ -1740,12 +3467,232 @@ videoChanged: "video-changed"
 /** user-defined types **/
 
 /**
+ * Whether Sokki tells the others in the meeting chat that it records
+ * (`MeetingSettings::chat_notice`).
+ */
+export type ChatNoticeMode = 
+/**
+ * On every recorded call, a row top right offers to post the line.
+ */
+"ask" | 
+/**
+ * Posted on every recorded call, without asking.
+ */
+"always" | "never"
+/**
+ * Sent when a page starts or ends being written.
+ */
+export type CoachChanged = { meeting_id: string | null }
+/**
+ * Whether the coach is on, and who reads the transcripts for it.
+ */
+export type CoachState = { enabled: boolean; 
+/**
+ * Who reads the transcripts when the model is a cloud API or a CLI
+ * ("Anthropic", "OpenAI", "OpenRouter"); null when it runs on this Mac.
+ */
+sends_to: string | null }
+export type AgentChoice = { id: string; label: string; installed: boolean; known_issue: string | null }
+export type ChatMsg = { role: string; text: string }
+export type ChatReply = { text: string; card: WorkflowCard | null; agent: string; seconds: number }
+export type HookRow = { name: string; 
+/**
+ * The event ("meeting.note_ready", "schedule", …).
+ */
+on: string; cron: string | null; 
+/**
+ * `calendar.upcoming`: how many seconds before the meeting it runs.
+ */
+before_s: number | null; run: string; enabled: boolean; 
+/**
+ * The last run: "ok", "failed", "timeout", "error", "running".
+ */
+last_status: string | null; 
+/**
+ * When it started, Unix ms.
+ */
+last_at: number | null; 
+/**
+ * Its entry as it stands in hooks.toml (`[[hook]]` and its lines),
+ * shown under its gear.
+ */
+toml: string; 
+/**
+ * The last run's log file, for "Protokoll".
+ */
+last_log: string | null }
+/**
+ * What "Aufgaben abarbeiten lassen" runs with when the person changed
+ * nothing: shown under its gear, and what "Sokkis … wiederherstellen"
+ * goes back to. The person's own are `meetings.tasks_prompt` and
+ * `meetings.tasks_flags_*`.
+ */
+/**
+ * One task from one meeting's note, as the index has it.
+ */
+export type TaskRow = { meeting_id: string; meeting_title: string; 
+/**
+ * When the meeting started, RFC 3339.
+ */
+date: string; text: string; owner: string | null; 
+/**
+ * Owned by the person (person id "me").
+ */
+mine: boolean; done: boolean; 
+/**
+ * Where the transcript says it, ms into the meeting.
+ */
+at_ms: number | null; 
+/**
+ * What was said there.
+ */
+quote: string | null; 
+/**
+ * "bis Freitag" as said.
+ */
+due_text: string | null }
+export type TasksDefaults = { 
+/**
+ * Sokki's prompt for the app language.
+ */
+prompt: string; flags_claude: string; flags_codex: string; 
+/**
+ * The model each agent runs with ("sonnet", "" = the CLI's own).
+ */
+model_claude: string; model_codex: string }
+export type TasksRow = { on: boolean; agent: string; last_status: string | null; last_at: number | null }
+export type WaitingItem = { meeting_id: string; meeting_title: string; item_id: string; kind: string; task: string; title: string; summary: string; to: string[]; subject: string; body: string; file_path: string | null; agent: string; at: string; continue_in: string | null }
+export type WorkflowCard = { name: string; title: string; when: string; then: string; data_to: string[]; tested: boolean; test_summary: string; on: string }
+export type WorkflowsView = { tasks: TasksRow; hooks: HookRow[]; hooks_error: string | null; hooks_file: string; waiting: WaitingItem[]; agents: AgentChoice[]; slack_available: boolean; slack_connected: boolean; gmail: string | null; tasks_defaults: TasksDefaults; 
+/**
+ * `sokki` inside the app, for the prompt the person copies into their
+ * AI tool (it may not be on their PATH).
+ */
+sokki_bin: string | null; t3_installed: boolean }
+export type MeetingRun = { agent: string; at: string; items: RunItem[]; continue_in: string | null }
+export type RunItem = { title: string; status: string }
+/**
+ * One run of a workflow, for "Verlauf" in its panel (Robin 17.12.2026,
+ * 3A: "did the workflow work?").
+ */
+export type RunRow = { id: number; 
+/**
+ * When it started, Unix ms.
+ */
+started_ms: number; 
+/**
+ * "ok", "failed", "timeout", "error", "running".
+ */
+status: string; 
+/**
+ * "event", "manual" (`sokki hooks run`) or "test".
+ */
+trigger: string; 
+/**
+ * The meeting's title, when it ran for a meeting.
+ */
+meeting: string | null; 
+/**
+ * A failed run: what happened, in a few words ("exited with 1").
+ */
+error: string | null; 
+/**
+ * A failed run: the last line its log has, which usually says why.
+ */
+last_line: string | null; has_log: boolean; 
+/**
+ * "Aufgaben abarbeiten lassen": how many things the agent prepared
+ * for the meeting.
+ */
+prepared: number | null }
+/**
+ * Which of the coach's two pages about the person.
+ */
+export type ProfileKind = 
+/**
+ * "Wer du bist": every four weeks.
+ */
+"who" | 
+/**
+ * "Diese Woche": every Monday.
+ */
+"week"
+/**
+ * One of the pages on the Coach page.
+ */
+export type CoachProfilePage = { profile: CoachProfileView | null; 
+/**
+ * It waits or is being written now.
+ */
+running: boolean; 
+/**
+ * The coach is on and the language model ready, so one can be written.
+ */
+can_write: boolean; 
+/**
+ * Why the last one couldn't be written, until one is.
+ */
+error: string | null; 
+/**
+ * When the next one is written on its own (Unix ms).
+ */
+next_ms: number | null; 
+/**
+ * Who reads the meetings for it, as on the page's privacy line.
+ */
+sends_to: string | null }
+/**
+ * The person's newest profile, as the page shows it.
+ */
+export type CoachProfileView = { 
+/**
+ * The fragment, cleaned when it was written; the page cleans it again
+ * and shows it without JavaScript.
+ */
+html: string; created_ms: number; model: string; meetings: number; 
+/**
+ * The oldest and newest meeting it read (Unix ms).
+ */
+from_ms: number | null; to_ms: number | null; cites_kept: number; 
+/**
+ * Quotes the model gave that aren't in the transcript (shown struck).
+ */
+cites_unverified: number }
+/**
  * The container-level `serde(default)` (backed by the `Default` impl below)
  * guarantees every field — including ones added in the future — falls back to
  * its `get_default_settings()` value when missing from a stored settings
  * object, so a partial store can never fail the whole load (#1619).
  * Field-level defaults below take precedence where present.
  */
+export type AiProgram = { 
+/**
+ * `claude-desktop`, `claude-code`, `codex` or `cursor`.
+ */
+id: string; name: string; installed: boolean; state: AiProgramState }
+export type AiProgramState = "off" | "connected" | 
+/**
+ * Sokki's entry, but not in every file or for another `sokki`:
+ * connecting again repairs it.
+ */
+"outdated" | 
+/**
+ * Another server is called `sokki` there; Sokki leaves it alone.
+ */
+"taken" | 
+/**
+ * The program's settings can't be read; Sokki leaves them alone.
+ */
+"unreadable"
+export type AiPrograms = { 
+/**
+ * Empty where Sokki can't connect any (no `sokki` in this build).
+ */
+programs: AiProgram[]; 
+/**
+ * The Claude app has been running since before its entry changed here.
+ */
+reopen_claude: boolean }
 export type AppSettings = { 
 /**
  * Internal settings schema marker for one-time migrations. Fresh installs
@@ -1784,7 +3731,50 @@ selected_channel?: number | null; clamshell_microphone?: string | null; selected
  * Every language the person dictates in (codes, e.g. ["en", "zh"]),
  * picked during onboarding. Empty until then.
  */
-spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
+spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; 
+/**
+ * Developer mode, "Keep what I write": saves the text the user sends
+ * or leaves in any app, with the app and the time, in
+ * `<app data>/typing_log/` on this Mac only (`sokki-journal`). Never
+ * password fields, secure input, terminals or password managers.
+ * On by default since schema 9 (Robin, 2026-11-26: the data stays on
+ * the Mac, and word learning and autocorrect learn from it).
+ */
+keep_what_i_write?: boolean; 
+/**
+ * Apps "Keep what I write" never reads, as bundle ids, on top of the
+ * built-in list (password managers, terminals). E.g. ["com.apple.mail"].
+ */
+journal_excluded_apps?: string[]; 
+/**
+ * Learn names and terms from what "Keep what I write" keeps: once a
+ * day while the Mac is idle, a local language model checks each new
+ * word and Sokki speaks it to itself to hear how the speech model
+ * writes it (`learn_words.rs`). Does nothing while the journal is off.
+ * On by default (schema 11, Robin, 2026-11-26).
+ */
+learn_words?: boolean; 
+/**
+ * Words learned from the user's writing (Vocabulary › Learned from
+ * your writing). They reach dictation and meeting summaries like the
+ * Vocabulary list.
+ */
+vocabulary_learned?: string[]; 
+/**
+ * How the speech model writes a word ("Fassel" for "Vercel"): from the
+ * hear test or from the user's own fixes. Dictations get these fixed
+ * exactly.
+ */
+vocabulary_heard_as?: HeardAs[]; 
+/**
+ * Learned words and "heard as" forms the user removed, lowercase:
+ * never learned again.
+ */
+vocabulary_rejected?: string[]; 
+/**
+ * When word learning last ran, ms since 1970.
+ */
+learn_words_last_run?: number; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
 /**
  * Experimental, macOS only: move a Bluetooth headset (AirPods) to this
  * Mac while recording, so its microphone does not return silence while
@@ -1796,7 +3786,21 @@ airpods_mode?: boolean; keyboard_implementation?: KeyboardImplementation; show_t
  * after the target app actually reads the transcript, instead of after a
  * fixed delay. See `paste_tx`. macOS and Windows only.
  */
-reliable_paste?: boolean; typing_tool?: TypingTool; external_script_path?: string | null; filler_word_removal_enabled?: boolean; 
+reliable_paste?: boolean; 
+/**
+ * Beta, macOS: writing mode (`writing.rs`). The post-processing key
+ * (⌥⇧Space) records an instruction ("reply that Friday works"); Sokki
+ * reads the app in front (selection, field, the window's text), finds
+ * passages in the meetings and pastes what a language model writes.
+ * Off by default; `sokki config writing_beta true` turns it on
+ * (docs/research/scribe-mode-2026-12.md).
+ */
+writing_beta?: boolean; 
+/**
+ * Writing mode with Claude Code instead of the built-in model: the
+ * instruction, the window's text and the passages go to Anthropic.
+ */
+writing_beta_claude?: boolean; typing_tool?: TypingTool; external_script_path?: string | null; filler_word_removal_enabled?: boolean; 
 /**
  * Clean up each dictation with the built-in cleanup model before it
  * is pasted (`dictation_cleanup`): fillers, repetitions and
@@ -1806,13 +3810,51 @@ reliable_paste?: boolean; typing_tool?: TypingTool; external_script_path?: strin
  */
 dictation_cleanup_enabled?: boolean; 
 /**
+ * Clean up dictations with the person's own Claude Code instead of the
+ * built-in model, when Sokki finds it. Off by default.
+ */
+dictation_cleanup_cli?: boolean; 
+/**
+ * Claude's model for the dictation cleanup: "sonnet" or "haiku".
+ * Empty: `dictation_cleanup::DEFAULT_CLI_MODEL`.
+ */
+dictation_cleanup_cli_model?: string; 
+/**
  * Fix typos as you type, in the apps where macOS doesn't (Chrome, Slack,
  * Claude …), with the phone keyboard's model (`autocorrect`). Backspace
  * right after a fix undoes it. Never in Apple's apps, terminals, code
  * editors, password managers or password fields. macOS only. Off until
  * the user turns it on (Robin, 25.11.2026: for everyone, off by default).
  */
-autocorrect_enabled?: boolean; custom_filler_words?: string[] | null; 
+autocorrect_enabled?: boolean; 
+/**
+ * After a word typed key by key that the Mac's spell checker doesn't
+ * know and autocorrect leaves, a small pill offers to add it to the
+ * Wörterbuch (click or ⌃⌥W while it shows; once per word). A fix undone
+ * with Backspace goes to the Wörterbuch too. Wörterbuch words (the
+ * meeting glossary) are also taught to the Mac's spell checker, so no
+ * app underlines them. macOS only. Off by default: Robin tries it first
+ * (27.11.2026), then it may go to everyone.
+ */
+autocorrect_add_words?: boolean; 
+/**
+ * The user's abbreviations, written out while typing.
+ */
+abbreviations?: Abbreviation[]; 
+/**
+ * How Sokki writes English words: American or British spelling, the other
+ * one rewritten while typing ("organise" -> "organize"), or both left as
+ * typed. None until the user picks, on the dictionary pill after typing a
+ * word both ways, or on the Wörterbuch page (Robin, 30.11.2026). macOS only.
+ */
+english_spelling?: EnglishSpelling | null; 
+/**
+ * Typos the user told Sokki to fix from now on ("definately" ->
+ * "definitely"), from the dictionary pill or the Wörterbuch page. Fixed
+ * like an abbreviation while typing; Backspace right after keeps the typed
+ * word once. macOS only.
+ */
+typo_fixes?: TypoFix[]; custom_filler_words?: string[] | null; 
 /**
  * Fresh installs default from the OS locale; existing stores are migrated
  * in `apply_settings_migrations`.
@@ -1848,11 +3890,42 @@ overlay_style?: OverlayStyle;
 /**
  * Meeting notes (this fork): recording, speakers, summary and the notes folder.
  */
-meetings?: MeetingSettings }
+meetings?: MeetingSettings; 
+/**
+ * The notes space's folder ("Notizen ⇧⌘N"): any folder of Markdown
+ * files, also an Obsidian vault. Empty: the Obsidian vault opened last,
+ * else ~/Documents/Notizen (`notes_space::default_root`).
+ */
+notes_space_dir?: string | null; 
+/**
+ * Standalone notes ("+ Notiz", before 0.10.2) already copied into the
+ * notes space as Markdown files, by id. Each is copied once.
+ */
+notes_space_imported?: string[] }
 /**
  * What the footer shows: the new version and how long Sokki will be away.
  */
 export type ReadyUpdate = { version: string; seconds: number }
+/**
+ * What "Das war jemand anderes" did in one meeting.
+ */
+export type Reassigned = {
+/**
+ * Transcript lines that changed speaker.
+ */
+lines: number;
+/**
+ * The person picked already spoke here: one chip now.
+ */
+merged: boolean;
+/**
+ * Whether the picked person learned the voice (only with consent).
+ */
+check: VoiceSampleCheck | null;
+/**
+ * Other meetings with the same voice under the same unconfirmed name.
+ */
+elsewhere: SameGuess[] }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AutoUnavailableReason = 
@@ -1887,9 +3960,284 @@ export type ChineseScript =
  * Traditional, in Hong Kong's standard forms.
  */
 "traditional_hk"
+/**
+ * One Claude Code login on this Mac (a subscription), for Settings ›
+ * Models: whether it is signed in, under which address and plan, whether
+ * it is at its usage limit, and whether it writes next.
+ */
+export type ClaudeLogin = { 
+/**
+ * Its config folder; null: the default (`~/.claude`).
+ */
+dir: string | null; 
+/**
+ * "default", "t3", "env" or "settings".
+ */
+source: string; logged_in: boolean | null; email: string | null; 
+/**
+ * "max", "pro", …
+ */
+plan: string | null; 
+/**
+ * At its usage limit until then (Unix seconds).
+ */
+limited_until: number | null; 
+/**
+ * The next request runs under it.
+ */
+writing: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 export type CustomSounds = { start: boolean; stop: boolean }
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
+/**
+ * One "heard as" form of a word.
+ */
+export type Abbreviation = { 
+/**
+ * What the user types, e.g. "eig".
+ */
+short: string; 
+/**
+ * What Sokki writes instead, e.g. "eigentlich".
+ */
+long: string }
+/**
+ * How Sokki writes English words while typing.
+ */
+export type EnglishSpelling = 
+/**
+ * "organize", "artifact": British spellings are rewritten.
+ */
+"american" | 
+/**
+ * "organise", "artefact": American spellings are rewritten.
+ */
+"british" | 
+/**
+ * Both left as typed.
+ */
+"both"
+/**
+ * A typo Sokki fixes while typing: `typed` is written as `fix`.
+ */
+export type TypoFix = { 
+/**
+ * What the user types, e.g. "definately".
+ */
+typed: string; 
+/**
+ * What Sokki writes instead, e.g. "definitely".
+ */
+fix: string }
+/**
+ * A typo the user keeps typing, for the Wörterbuch page.
+ */
+/**
+ * What Sokki did with a verdict.
+ */
+export type Action = 
+/**
+ * `typed` is written as `fix` from now on
+ */
+{ kind: "fix"; fix: string } | 
+/**
+ * into the Wörterbuch, written as `word`
+ */
+{ kind: "add"; word: string } | 
+/**
+ * nothing (unsure, or an answer Sokki doesn't trust)
+ */
+{ kind: "nothing" }
+/**
+ * One line of `word_judge.jsonl`.
+ */
+/**
+ * What the model said about one word.
+ */
+export type Verdict = "typo" | "misspelling" | "new_word" | "unsure"
+export type Judged = { 
+/**
+ * when, ms since 1970
+ */
+t: number; word: string; verdict: Verdict; 
+/**
+ * the model's spelling of the word
+ */
+correct: string; action: Action; 
+/**
+ * the user took it back on the Wörterbuch page
+ */
+undone?: boolean; 
+/**
+ * where the word was typed: "mac" or "phone"
+ */
+from?: string }
+export type RepeatedTypo = { typed: string; fix: string; 
+/**
+ * how often it was typed (from the offers log)
+ */
+count: number; 
+/**
+ * Sokki fixes it already (`typo_fixes`)
+ */
+fixed: boolean }
+/**
+ * A page of Sokki's own window (the sidebar's sections, `Sidebar.tsx`).
+ */
+export type AppSection = "models" | 
+/**
+ * The microphone and sounds.
+ */
+"sound" | "settings"
+/**
+ * What one button does to end a problem.
+ */
+export type Fix = 
+/**
+ * Google's sign-in for sending through Gmail, at once; afterwards the
+ * notes that weren't sent go out.
+ */
+{ kind: "reconnect_gmail" } | 
+/**
+ * Slack's sign-in; afterwards the huddle notes that weren't posted are.
+ */
+{ kind: "reconnect_slack" } | 
+/**
+ * Google's sign-in for one calendar account.
+ */
+{ kind: "reconnect_google_calendar"; email: string } | 
+/**
+ * The computer's settings, at the exact pane.
+ */
+{ kind: "system_settings"; pane: SystemPane } | 
+/**
+ * Sokki's window at the page where the choice is (a model, a
+ * microphone): from the overlay or the tray too.
+ */
+{ kind: "open_section"; section: AppSection } | 
+/**
+ * Workflows, with the panel of workflow `name` open (its hook's
+ * name, `sokki-tasks` for Sokki's own): its history and log say why it failed.
+ */
+{ kind: "open_workflow"; name: string }
+export type FixWord = { id: string; from: string; to: string; 
+/**
+ * Only this place; `None`: everywhere in this meeting.
+ */
+only: WordPlace | null; 
+/**
+ * Other meetings to change too (every place there).
+ */
+also: string[]; 
+/**
+ * Put `to` in the Wörterbuch, heard as `from` (and as each variant).
+ */
+dictionary: boolean; 
+/**
+ * Other heard forms of the same word, written right too, in the same
+ * meetings. Ignored with `only`.
+ */
+variants?: string[] }
+/**
+ * A dictation whose word is fixed: its id, the word, the right spelling.
+ */
+export type FixDictationWord = { id: number; from: string; to: string; 
+/**
+ * Only this occurrence in the text the dictation shows; `None`: all.
+ */
+only: number | null; variants?: string[]; 
+/**
+ * Put `to` in the Wörterbuch, heard as `from` (and each variant).
+ */
+dictionary: boolean }
+export type FixedWord = { 
+/**
+ * Places changed, in all meetings.
+ */
+changed: number; 
+/**
+ * Meetings changed.
+ */
+meetings: number; 
+/**
+ * For [`undo`].
+ */
+undo: number }
+/**
+ * One corrected name, as the meeting keeps it.
+ */
+export type NameFixRecord = { 
+/**
+ * What the transcript said, e.g. "calendarly".
+ */
+heard: string; 
+/**
+ * The name written now, e.g. "Calendly".
+ */
+name: string; 
+/**
+ * "company", "product", "place", "public person" or "other".
+ */
+kind: string; 
+/**
+ * The model looked it up on the web.
+ */
+searched: boolean; 
+/**
+ * Places changed in the transcript (0 for a real word: the transcript
+ * keeps it, only the summary has the name).
+ */
+transcript: number; 
+/**
+ * Applied: the name's places in the note's transcript that Sokki
+ * wrote. Undone: the heard form's places the undo put back (indices
+ * as `fix_word::fix_note` counts them).
+ */
+at: number[]; 
+/**
+ * Taken back by the person.
+ */
+undone?: boolean; 
+/**
+ * Undone: the heard form's places in the summary the undo put back.
+ */
+summary_at?: number[]; 
+/**
+ * Undone: the undo put the heard form back into the title.
+ */
+title_undone?: boolean; 
+/**
+ * What Sokki learned from it: "exact", "hint" or "" (known already).
+ */
+learned?: string; 
+/**
+ * The name was added to the Wörterbuch by this fix.
+ */
+word_added?: boolean }
+export type HeardAs = { 
+/**
+ * What the speech model writes, e.g. "Fassel".
+ */
+heard: string; 
+/**
+ * The word meant, e.g. "Vercel".
+ */
+word: string; 
+/**
+ * "hear_test" (Sokki spoke a learned word to itself), "dictionary" (the
+ * same for a Wörterbuch word, also those the word judge added),
+ * "correction" (the user fixed a dictation), "name_check" (the
+ * summary's model corrected a name it isn't a word for, e.g.
+ * "calendarly" → "Calendly") or "name_hint" (the same for a real word,
+ * e.g. "lantern" → "Lanternly": never replaced, only named to the
+ * summary's model as a confusion to watch for).
+ */
+source: string; 
+/**
+ * The meeting the pair was learned from (its title), for the
+ * Wörterbuch. None for the other sources.
+ */
+meeting?: string | null }
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; 
 /**
  * The name of the file this entry was transcribed from; `None` for a
@@ -1922,6 +4270,14 @@ export type ImplementationChangeResult = { success: boolean;
  * List of binding IDs that were reset to defaults due to incompatibility
  */
 reset_bindings: string[] }
+/**
+ * What Settings shows under "Keep what I write".
+ */
+export type JournalStats = { entries: number; bytes: number; 
+/**
+ * The first day with an entry, "YYYY-MM-DD".
+ */
+since: string | null }
 export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_pid: number | null; culprit_name: string | null; 
 /**
  * Counts only — key identity is deliberately never captured.
@@ -2000,6 +4356,32 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
  * Whether this build can send through Gmail, and the connected address.
  */
 export type GmailStatus = { available: boolean; connected: string | null }
+export type GoogleCalendarStatus = { available: boolean; accounts: AccountState[] }
+/**
+ * One account for Settings.
+ */
+export type AccountState = { email: string; 
+/**
+ * Unix seconds of the last good read.
+ */
+read_at: number | null; 
+/**
+ * Events today and tomorrow, from the last read.
+ */
+events: number; 
+/**
+ * The last error, if the last read failed.
+ */
+error: string | null; 
+/**
+ * Google wants a new sign-in (in its test mode after 7 days).
+ */
+sign_in_again: boolean; 
+/**
+ * Unix seconds when the next timed event starts (setup's "next
+ * meeting 10:00"), from the last read.
+ */
+next_start: number | null }
 /**
  * Whether Sokki may read the calendar.
  */
@@ -2036,7 +4418,28 @@ export type MailProblem =
 /**
  * The event has nobody to send to (only the person, or all objected).
  */
-"no_recipients"
+"no_recipients" | 
+/**
+ * Nobody who spoke has a name and an address yet.
+ */
+"no_people" | 
+/**
+ * Everyone with a name and an address is only Sokki's guess: held
+ * until the user confirms them (the line under the mail line).
+ */
+"only_guesses"
+/**
+ * A named person the notes don't go to by themselves: Sokki only guessed
+ * the name and no list says they were there (Robin, 2026-12-16, after a
+ * voice guess mailed the notes to someone who wasn't in the call). One
+ * click ([`release`]) confirms the name and sends to them too.
+ */
+export type MailHeld = { name: string; email: string; 
+/**
+ * How Sokki came to the name: "voice", "call_app" or "unconfirmed"
+ * (from before Sokki kept the reason).
+ */
+why: string }
 export type MailRecipient = { name: string | null; email: string }
 export type MailSkipped = { 
 /**
@@ -2063,7 +4466,23 @@ mailed: Mailed | null;
 /**
  * Being sent right now.
  */
-sending: boolean }
+sending: boolean; 
+/**
+ * In-person meeting (automatic mail skipped by default; manual send works).
+ */
+in_person: boolean; 
+/**
+ * Guessed names off every list: no mail without the user's click.
+ */
+held: MailHeld[]; 
+/**
+ * The meeting has a guest list, a huddle or a call's participant list.
+ */
+has_list: boolean; 
+/**
+ * The meeting has a calendar guest list ("not invited" means something).
+ */
+has_guest_list: boolean }
 /**
  * Where sending stands, for Settings: calendar access and Mail's accounts.
  */
@@ -2103,7 +4522,65 @@ export type MessageView = { id: number; title: string; text: string;
 /**
  * The main button; none: just "OK".
  */
-action_label: string | null; action_url: string | null; action_update: boolean }
+action_label: string | null; action_url: string | null; action_update: boolean; 
+/**
+ * The catalog model to download and use.
+ */
+action_model: string | null }
+export type AutoOutcome = 
+/**
+ * Still recording.
+ */
+"recording" | 
+/**
+ * Stopped by itself and kept.
+ */
+"kept" | 
+/**
+ * Stopped by itself and deleted: the conversation was too short.
+ */
+"deleted" | 
+/**
+ * The user stopped it (kept as a meeting).
+ */
+"stopped"
+/**
+ * One meeting that started by itself.
+ */
+export type AutoStart = { meeting_id: string; 
+/**
+ * Local time, RFC 3339.
+ */
+started_at: string; outcome: AutoOutcome; 
+/**
+ * Seconds of conversation, once it stopped by itself.
+ */
+talk_s: number | null; 
+/**
+ * The meeting's title, filled in when read (not stored).
+ */
+title?: string | null }
+/**
+ * What Sokki keeps of the user's own voice from meetings in "Deine Daten"
+ * (`voice_data::add_meeting`; `MeetingSettings::meeting_clips`).
+ */
+export type MeetingClips = 
+/**
+ * Every own microphone segment, until the user deletes them (as
+ * before 10 Dec 2026).
+ */
+"keep" | 
+/**
+ * Deleted 30 days after the meeting. The default (Robin, 10 Dec 2026:
+ * "dass man seine eigenen snippets 30 Tage behält, falls man damit
+ * iwas machen will").
+ */
+"days30" | 
+/**
+ * None: nothing of a meeting goes into "Deine Daten", and turning this
+ * on deletes the meeting clips already kept.
+ */
+"none"
 export type MeetingRecord = { id: string; 
 /**
  * Local start time, RFC 3339.
@@ -2123,6 +4600,12 @@ source_app: string | null; title: string | null; note_path: string | null; speak
  */
 warnings: string[]; 
 /**
+ * The button for a warning, keyed by its line: the line said what's
+ * wrong, the button fixes it right there (`crate::fix`, such as "Gmail
+ * verbinden" under "Notes not sent: Gmail is no longer connected.").
+ */
+warning_fixes?: Partial<{ [key in string]: Fix }>; 
+/**
  * Set while the note lacks a summary that should be there.
  */
 summary_missing?: SummaryMissing | null; 
@@ -2130,6 +4613,17 @@ summary_missing?: SummaryMissing | null;
  * When the audio was deleted, if it was.
  */
 audio_deleted: boolean; 
+/**
+ * Until when (RFC 3339) a few seconds of each speaker stay after the
+ * audio was deleted (`meetings.speaker_sample_hours`), so the user can
+ * still hear who speaks. `None`: no samples.
+ */
+samples_until?: string | null; 
+/**
+ * The person chose to keep this meeting's recording, whatever
+ * `meetings.keep_audio_days` says (a doctor's visit to listen to again).
+ */
+keep_audio?: boolean; 
 /**
  * After processing: `true` for an online meeting (someone spoke on the
  * system track), `false` for everything on one microphone.
@@ -2152,7 +4646,69 @@ sample?: boolean;
 /**
  * The notes went to the meeting's attendees (`meeting/mail.rs`).
  */
-mailed?: Mailed | null }
+mailed?: Mailed | null; 
+/**
+ * A note the person typed without a recording ("+ Notiz"): no audio,
+ * never processed. Its text is `notes.md` in its folder
+ * ([`super::own_notes`]). Starting a recording from it makes a meeting.
+ */
+note_only?: boolean; 
+/**
+ * The model that wrote the summary, as "provider|model"
+ * (`sokki_engine::llm::model_key`). None: no summary, or from before
+ * it was recorded.
+ */
+summary_model?: string | null; 
+/**
+ * Names the summary's model corrected in this meeting
+ * (`meeting/name_check.rs`), for the line under the summary.
+ */
+name_fixes?: NameFixRecord[]; 
+/**
+ * Sokki is bringing the summary along with a speaker named again
+ * (`meeting/summary_names.rs`). Never left set by a quit.
+ */
+summary_updating?: boolean; 
+/**
+ * When the automatic mail goes out (RFC 3339): 15 minutes after the
+ * note is done, so a wrong name can be fixed first (Robin, 3 Dec 2026;
+ * `meeting/mail.rs`). None when nothing waits.
+ */
+mail_at?: string | null; 
+/**
+ * The person said "Nicht senden": the automatic mail doesn't go. Can
+ * be said while the meeting is still being processed (Robin,
+ * 2026-12-15); then the Slack post is held too ([`Self::post_held`]).
+ */
+mail_held?: boolean; 
+/**
+ * The person said "Senden" for this meeting, so the notes go out when
+ * they're done even with automatic sending switched off.
+ */
+mail_wanted?: boolean; 
+/**
+ * "Nicht senden" said before the notes were complete (processed, or
+ * the summary still missing): no post into the Slack huddle's thread
+ * either. Its own flag, so an older
+ * `mail_held` (the mail only) keeps its post.
+ */
+post_held?: boolean; 
+/**
+ * People who were in the meeting but said nothing, added by hand
+ * (Robin, 4 Dec 2026: someone joined the call unplanned and never
+ * spoke). In the note's participants and the mail, not a speaker.
+ */
+present?: string[]; 
+/**
+ * Names the user confirmed for the notes mail ("Doch an …") that have
+ * no speaker of their own to mark (`mail.rs::release`).
+ */
+mail_confirmed?: string[];
+/**
+ * "Neu zusammenfassen": running, done (the summary before it is kept,
+ * "Vorherige zurück"), or failed (`meeting/summary_redo.rs`).
+ */
+summary_redo?: SummaryRedo | null }
 /**
  * Settings for meeting notes. Every field falls back to its default when
  * missing, so older stores load unchanged.
@@ -2177,13 +4733,146 @@ diarization_enabled: boolean;
  * Code"]. The summary prompt lists them, so the summary spells them
  * right where the transcript has a misheard form ("Cloud Code"). The
  * transcript itself stays as recognised. The dictation `custom_words`
- * are added automatically.
+ * are added automatically. Dictation uses these words too: exact
+ * "heard as" fixes, and the sound-and-spelling swap for words of 6+
+ * letters.
  */
 glossary: string[]; 
 /**
  * Write a summary, decisions and action items with a language model.
  */
 summary_enabled: boolean; 
+/**
+ * The coach: its two pages about the person, "Wer du bist" (every four
+ * weeks) and "Diese Woche" (every Monday), written by the summary's
+ * language model from the transcripts. Off: no page is written, not
+ * even on "Neu schreiben". Text only; needs `summary_enabled`. (Until
+ * 0.2.137 it also marked patterns in every meeting; dropped 8 Dec 2026.)
+ */
+coach_enabled: boolean; 
+/**
+ * The prompt of the coach's page "Wer du bist" (every four weeks):
+ * what the summary's language model writes about the person from their
+ * last 20 meetings, as free HTML. Empty: Sokki's own prompt
+ * (`sokki_engine::profile::DEFAULT_PROMPT`: short version, job guessed,
+ * Big Five, PrinciplesYou, types for fun, Gottman, listening and
+ * conflict style, language style matching, hours, vocabulary). The app
+ * adds the meetings and the numbers counted on the Mac after it.
+ */
+coach_profile_prompt?: string; 
+/**
+ * Who last changed `coach_profile_prompt`, for the line under it in
+ * Einstellungen › Coach: "app" (in Sokki), or the name `sokki coach
+ * prompt` gives (`SOKKI_BY`, "Claude" in a Claude Code session, else
+ * "Terminal"). Empty: nobody yet.
+ */
+coach_profile_prompt_by?: string; 
+/**
+ * When `coach_profile_prompt` last changed (Unix ms); 0: never.
+ */
+coach_profile_prompt_at_ms?: number; 
+/**
+ * The prompt of "Aufgaben abarbeiten lassen" (Workflows): a template
+ * with `{{ich}} {{titel}} {{zeit}} {{teilnehmer}} {{aufgaben}}
+ * {{notiz}}` that Sokki fills in after each meeting. Empty: Sokki's
+ * own for the app language
+ * (`sokki_engine::workflows::tasks::default_prompt`). Also `sokki
+ * prompt set tasks`.
+ */
+tasks_prompt?: string; 
+/**
+ * Who last changed `tasks_prompt`: "app", or what `sokki prompt set`
+ * gives (`SOKKI_BY`, "Claude", "Terminal"). Empty: nobody yet.
+ */
+tasks_prompt_by?: string; 
+/**
+ * When `tasks_prompt` last changed (Unix ms); 0: never.
+ */
+tasks_prompt_at_ms?: number; 
+/**
+ * What Claude Code may do in "Aufgaben abarbeiten lassen": its
+ * `--tools`, `--permission-mode` and `--allowedTools` flags. Empty:
+ * Sokki's, which keep it in the meeting's folder with Sokki's read
+ * commands (`meeting_core::cli_llm::default_agent_flags`).
+ */
+tasks_flags_claude?: string; 
+/**
+ * The same for Codex: its `--sandbox` and `-c` flags. Empty: Sokki's.
+ */
+tasks_flags_codex?: string; 
+/**
+ * Where the person continues what "Aufgaben abarbeiten lassen"
+ * prepared: "" = the agent's own app, "t3" = a new thread in T3 Code.
+ */
+tasks_continue_in?: string; 
+/**
+ * The Aufgaben page in the sidebar: every task from every meeting.
+ * Off: the entry is gone; notes still list their tasks, and
+ * `sokki tasks` still finds them. Its switch is on the page itself and
+ * in Einstellungen › Meetings (Robin, 14.12.2026: "Most users won't
+ * want it, but they should turn it off themselves").
+ */
+tasks_page: boolean; 
+/**
+ * "Neu anfangen" on the Aufgaben page, Unix seconds: open tasks of
+ * meetings that started before it leave "Offen" (they stay under
+ * "Alle"). Nothing is written into the notes. 0: every open task shows.
+ */
+tasks_since: number; 
+/**
+ * The prompt of the coach's page "Diese Woche" (every Monday, from
+ * the last seven days). Empty: Sokki's own prompt
+ * (`sokki_engine::profile::DEFAULT_WEEK_PROMPT`: the week in numbers
+ * against the usual, three things to try, Gottman, listening, the
+ * week's moments, psychological safety).
+ */
+coach_week_prompt?: string; 
+/**
+ * Who last changed `coach_week_prompt` (as `coach_profile_prompt_by`).
+ */
+coach_week_prompt_by?: string; 
+/**
+ * When `coach_week_prompt` last changed (Unix ms); 0: never.
+ */
+coach_week_prompt_at_ms?: number; 
+/**
+ * Write the coach's pages by themselves ("Wer du bist" every four
+ * weeks, "Diese Woche" every Monday). Off: only "Neu schreiben" and
+ * `sokki coach profile [--week] --again` write one.
+ */
+coach_profile_auto?: boolean; 
+/**
+ * The language model that writes the profile, as "provider|model"
+ * (as the model picker names it: "claude_cli|sonnet", "local|qwen3.5:9b",
+ * "builtin"). Empty: the summary's.
+ */
+coach_profile_model?: string; 
+/**
+ * The prompt for meeting notes, all of it (`{{…}}` fields Sokki fills
+ * in: language, speakers, dictionary, citations, the reply's shape).
+ * Empty: Sokki's own (`meeting_core::summary::DEFAULT_PROMPT`).
+ */
+summary_prompt?: string; 
+/**
+ * Who last changed `summary_prompt`: "app", or the name `sokki
+ * summary prompt` gives (`SOKKI_BY`, "Claude", "Terminal").
+ */
+summary_prompt_by?: string; 
+/**
+ * When `summary_prompt` last changed (Unix ms); 0: never.
+ */
+summary_prompt_at_ms?: number; 
+/**
+ * Check names while the summary is written: Claude Code and Codex look
+ * up company, product and place names they don't know on the web and
+ * correct misheard ones in the summary and the transcript; the
+ * meeting lists them to take back. Never for people's names, and the
+ * search query holds only the name (and at most "company", "software",
+ * "app", "startup" or "place"). Never the calendar event's attendees
+ * either. Other models don't check names.
+ * A long meeting, summarised in parts, is not checked.
+ */
+name_check: boolean; 
 /**
  * End every summary (note, app, phone, copy) with the Sokki line
  * ("Summarized by AI. Local, free, open source. Dictation app and
@@ -2196,6 +4885,13 @@ footer_enabled: boolean;
  * (`sokki_engine::supporter`). Empty: none.
  */
 supporter_code: string; 
+/**
+ * Bounty credit: euros given as bounties on tickets that don't make a
+ * tier yet, as a signed code (`sokki_engine::supporter::credit`). It
+ * counts toward the tiers: once bounties reach a tier's price, Sokki
+ * swaps them for a supporter code by itself. Empty: none.
+ */
+supporter_credit: string; 
 /**
  * Which language model summarises: "local" (the server
  * at `llm_base_url`, normally Ollama; nothing leaves the computer),
@@ -2219,29 +4915,107 @@ llm_base_url: string;
  */
 llm_model: string; 
 /**
+ * Model for a CLI provider: "opus", "sonnet", "haiku" for Claude
+ * Code, a model name for Codex. Empty: Sokki's default
+ * (`sokki_engine::llm::default_cli_model`).
+ */
+cli_model: string; 
+/**
+ * Path of the CLI binary, when Sokki doesn't find it by itself (it
+ * looks on PATH, in ~/.local/bin, /opt/homebrew/bin, ~/.claude/local,
+ * nvm's folders and more). Empty: found.
+ */
+cli_path: string; 
+/**
+ * More Claude Code logins (a second subscription): config folders, as
+ * in `CLAUDE_CONFIG_DIR`. Sokki finds `~/.claude` and T3 Code's Claude
+ * instances by itself; when one login is at its usage limit, the next
+ * one writes. Example: `["~/.claude-work"]`.
+ */
+cli_claude_config_dirs: string[]; 
+/**
  * Keep the recorded audio for this many days after the note is written.
- * 0 deletes it as soon as processing succeeds.
+ * 0 deletes it as soon as processing succeeds, and the audio of older
+ * finished meetings too.
  */
 keep_audio_days: number; 
+/**
+ * Keep screen video recordings for this many days before deleting them
+ * automatically. Default: 90. 0 keeps them forever.
+ */
+keep_video_days: number; 
+/**
+ * The user's own microphone segments from meetings, kept as sound
+ * clips with their text in "Deine Daten" (`voice_data`). They serve
+ * only the sharing choices and the hours shown there; nothing
+ * recognises a voice from them (10 Dec 2026, a business user's data
+ * protection agreement; docs/research/privacy-for-business-2026-12.md).
+ */
+meeting_clips: MeetingClips; 
+/**
+ * When a meeting's sound is deleted after its note, a few seconds of
+ * each speaker stay this many hours, so the user can still hear who
+ * speaks while naming them. 0 keeps none. Default 48 (Robin, 10 Dec
+ * 2026).
+ */
+speaker_sample_hours: number; 
+/**
+ * "Nur meine Stimme merken": Sokki keeps no voiceprint of anyone but
+ * the user. Each meeting's `speakers.json` loses the other speakers'
+ * embeddings once Sokki has named them, voice profiles keep only the
+ * user's voice, and no one else's voice can be remembered. Turning it
+ * on deletes what is kept already. Names and addresses stay.
+ */
+only_my_voice: boolean; 
 /**
  * Offer to record when a meeting app starts using the microphone.
  */
 detection_enabled: boolean; 
 /**
  * When Sokki records a detected call (Zoom, Teams, Google Meet in
- * Chrome, Arc, Edge or Brave), post one line into the meeting's chat,
- * once per call, from the user's account: that Sokki records, locally,
- * and that "stop" in the chat stops and deletes the recording. Uses
- * Accessibility (`meeting/chat_notice.rs`).
+ * Chrome, Arc, Edge or Brave): one line in the meeting's chat, once per
+ * call, from the user's account, that Sokki records, locally, and that
+ * "stop" in the chat stops and deletes the recording. `ask` (default):
+ * a row top right on every recorded call offers to post it; `always`:
+ * posted without asking; `never`. Uses Accessibility
+ * (`meeting/chat_notice.rs`; Robin's picks 2026-12-06/07,
+ * docs/research/chat-notice-2026-12.md).
  */
-chat_notice_enabled: boolean; 
+chat_notice: ChatNoticeMode; 
+/**
+ * The line posted into the meeting chat, as the user wrote it. Empty:
+ * Sokki's own line in the app's language (`chat_notice::texts`).
+ */
+chat_notice_text: string; 
+/**
+ * Name the speakers of a recorded call after who the call app shows
+ * as speaking: Zoom's active-speaker tile, Google Meet's captions
+ * (Sokki turns Meet's captions on for this, visible to the user only).
+ * Uses Accessibility (`meeting/call_speakers.rs`).
+ */
+call_names_enabled: boolean; 
 /**
  * After a meeting, send its notes (summary, decisions, action items; no
- * transcript) to everyone invited in the calendar, from the user's own
- * Apple Mail and in their name. Off by default; the note's "Send to
- * everyone" button works either way (`meeting/mail.rs`).
+ * transcript) to everyone who was there (named speakers), from the user's own
+ * Gmail or Apple Mail and in their name. On by default (Robin,
+ * 2026-11-25: "summaries sent to everyone is on by default, and can be
+ * deactivated"); the note's "Send to everyone" button works either way
+ * (`meeting/mail.rs`).
  */
 mail_notes_auto: boolean; 
+/**
+ * The person set `mail_notes_auto` themselves (Settings). Until then
+ * the default may change under them; after, never.
+ */
+mail_notes_auto_set: boolean; 
+/**
+ * Also send notes automatically after in-person meetings. Off by default; manual sending always works.
+ */
+mail_notes_in_person: boolean; 
+/**
+ * Attach the transcript to the notes mail, as a text file.
+ */
+mail_transcript: boolean; 
 /**
  * The Gmail address notes are sent from, once Gmail is connected
  * (Settings › Meetings › Notes by mail). Shown only; the token is in
@@ -2257,10 +5031,92 @@ gmail_address: string | null;
  */
 gmail_testing: boolean; 
 /**
+ * After a Slack huddle, post the summary (with the Sokki line) into the
+ * huddle's thread as the user, with the transcript as a file. Needs
+ * "Connect Slack"; connecting turns it on (`meeting/slack.rs`).
+ */
+slack_post_huddles: boolean; 
+/**
  * Accept recordings from the Sokki phone app on the local network
  * (direct and end-to-end encrypted, paired by QR code; `meeting/phone_link.rs`).
  */
-phone_link_enabled: boolean }
+phone_link_enabled: boolean; 
+/**
+ * While a meeting records: say so when the microphone brings no speech
+ * (muted, wrong device) or a detected call brings no sound, once per
+ * recording (`meeting/silence.rs`).
+ */
+silence_hint_enabled: boolean; 
+/**
+ * Start a meeting by itself when the user's own voice talks near the
+ * Mac and no call app runs; stop it after two minutes without speech.
+ * On by default (Robin, 2026-11-26), but it only listens once the
+ * user's own voice is known (a voice profile named `user_name`). A
+ * one-line card has an Auto-Start switch that turns this off
+ * (`meeting/auto.rs`). While it listens, the microphone stays open.
+ */
+auto_start_enabled: boolean; 
+/**
+ * The person set `auto_start_enabled` themselves (the card's switch).
+ * Until then the default may change under them; after, never.
+ */
+auto_start_set: boolean; 
+/**
+ * Seconds Sokki listens in on a conversation, in memory only, before it
+ * shows it as a meeting (Robin, 2026-11-26: "Show at 60 s"). A
+ * conversation that ends sooner is dropped and nothing is kept. At most
+ * 240.
+ */
+auto_start_show_after_s: number; 
+/**
+ * A meeting that started by itself is deleted when its conversation
+ * lasted less than this many seconds, counted from when Sokki began
+ * listening in (Robin: "Conversation keeps going for more than 2 mins
+ * (else drop)").
+ */
+auto_start_min_talk_s: number; 
+/**
+ * One minute before a calendar event with a call link or other people:
+ * a row with "join" (records and opens the call) or "record"
+ * (`meeting/reminder.rs`). On by default, but it only works with the
+ * calendar access the person gave (for mail, or with this switch); it
+ * never asks by itself.
+ */
+reminders_enabled: boolean; 
+/**
+ * How many seconds before the start the reminder comes: 60, 180, 300
+ * or 600. Default 180 (Robin 2026-12-03: "lass es uns auf 3 min setzen
+ * per default"). Set on the Workflows page and in Settings › Meetings.
+ */
+reminder_lead_s: number; 
+/**
+ * Google accounts whose calendar Sokki reads directly
+ * (`meeting/gcal_account.rs`; tokens in the Keychain). Empty: none.
+ */
+google_calendars: string[]; 
+/**
+ * Names of the calendars whose events count as the user's own, as the
+ * Mac's calendar app shows them. Empty (the default): every calendar
+ * except other people's calendars shared into the user's account
+ * (`meeting_mail::calendar::own_events`). Reminders and the meeting's
+ * guests come only from these.
+ */
+own_calendars: string[]; 
+/**
+ * Extra email domains treated as `internal` when classifying meeting
+ * participants (in addition to non-freemail domains derived from
+ * connected mail/calendar accounts).
+ */
+internal_domains?: string[]; 
+/**
+ * Tags set on whole email domains ("everyone @acme.com is a
+ * customer"): domain -> tags. Asked once when a person gets a tag.
+ */
+domain_tags?: Partial<{ [key in string]: string[] }>; 
+/**
+ * "<domain> <tag>" pairs the user said no to; Sokki doesn't ask again.
+ */
+domain_tags_declined?: string[] }
 /**
  * Where a meeting is in its life.
  */
@@ -2296,6 +5152,68 @@ download: LlmDownload | null }
 /**
  * What setup needs to offer the summary model.
  */
+/**
+ * Why the summaries that wait for the language model haven't come yet: the
+ * meeting card says so (`summary_wait`), and after [`WAIT_NOTICE_AFTER`]
+ * a notice does (first-impression, 3.12.2026: a first meeting's summary
+ * waited 30 min for free memory without a word).
+ */
+export type SummaryWait = { 
+/**
+ * "" (nothing waits, or a retry is due), "memory" (the Mac has too
+ * little free memory for the model on it) or "model" (the language
+ * model isn't ready: see `state`).
+ */
+reason: string; 
+/**
+ * `sokki_engine::llm::Status::state` when `reason` is "model":
+ * "model_missing" (still downloading), "logged_out", "limited", …
+ */
+state: string; 
+/**
+ * What the model on this Mac needs, in bytes; 0 when unknown.
+ */
+needed_bytes: number; 
+/**
+ * Free memory now, in bytes; 0 when unknown.
+ */
+free_bytes: number; 
+/**
+ * How long this reason has held, in seconds.
+ */
+for_s: number }
+export type MachineGpu = { name: string; 
+/**
+ * Shares the computer's memory (Apple Silicon, Intel/AMD graphics in
+ * the processor), as opposed to a graphics card with its own.
+ */
+integrated: boolean; 
+/**
+ * The card's own memory in MB; 0 when the backend doesn't say.
+ */
+vram_mb: number }
+export type MachineProfile = { 
+/**
+ * "macos", "windows" or "linux".
+ */
+os: string; 
+/**
+ * "aarch64" or "x86_64".
+ */
+arch: string; apple_silicon: boolean; 
+/**
+ * The processor as the system names it ("Apple M1 Pro", "Intel(R)
+ * Core(TM) i5-8500 CPU @ 3.00GHz"); empty when unknown.
+ */
+chip: string; 
+/**
+ * Threads the processor runs at once.
+ */
+logical_cores: number; 
+/**
+ * Memory in bytes; 0 when unknown.
+ */
+memory_bytes: number; gpus: MachineGpu[] }
 export type SummarySetup = { 
 /**
  * The Mac's memory, in bytes; 0 when unknown.
@@ -2311,13 +5229,81 @@ builtin: string;
  */
 download: LlmDownload | null }
 /**
+ * What a processing meeting's page shows as its transcript.
+ */
+export type EarlyTranscript = { 
+/**
+ * Lines as the finished note's transcript reads in the app
+ * ("[00:03] Speaker 2: Hi."); the live kind has no speaker
+ * ("[00:03] Hi.").
+ */
+text: string; 
+/**
+ * The real transcript (speakers found); `false`: the live text.
+ */
+final: boolean }
+/**
  * A line the live transcript has heard.
  */
 export type LiveLine = { 
 /**
  * Seconds from the recording's start.
  */
-start_s: number; text: string }
+start_s: number; text: string; 
+/**
+ * Who said it, as far as known yet: `None` until a speaker window or
+ * the live stream has heard it (or speakers are off).
+ */
+speaker: LiveSpeaker | null }
+/**
+ * The speaker of a live line.
+ */
+export type LiveSpeaker = { 
+/**
+ * Stable while the call runs ("mic:S1"): the line keeps it unless a
+ * later speaker window decides otherwise.
+ */
+id: string; 
+/**
+ * The user (named as in the finished note).
+ */
+me: boolean; 
+/**
+ * "Speaker N" otherwise.
+ */
+number: number | null; 
+/**
+ * A speaker window covers the line; `false`: Sortformer's live stream
+ * guessed it, until the next window.
+ */
+sure: boolean }
+/**
+ * A coding CLI found on this Mac ("claude_cli", "codex_cli" or
+ * "copilot_cli"), for the
+ * hint that Sokki can use it and for Settings › Models.
+ */
+/**
+ * How far Sokki got setting up a CLI for the person, sent as the event
+ * `llm-cli-setup` while [`set_up_llm_cli`] runs.
+ */
+export type LlmCliSetup = { provider: string; 
+/**
+ * "installing", "signing_in", "done" or "failed".
+ */
+step: string; 
+/**
+ * The sign-in address the CLI printed ("browser didn't open?").
+ */
+url: string | null; 
+/**
+ * What went wrong ("failed").
+ */
+error: string | null }
+export type FoundLlmCli = { provider: string; path: string; 
+/**
+ * Signed in (asked without spending tokens); null: couldn't ask.
+ */
+logged_in: boolean | null }
 /**
  * What the settings page shows about the language model.
  */
@@ -2347,14 +5333,340 @@ hours: number;
  * All hours so far, rounded down.
  */
 total_hours: number }
-export type MeetingNoteParts = { summary: string; transcript: string }
+/**
+ * A name proposed for a speaker of a meeting, for the app.
+ */
+/**
+ * Someone Sokki may suggest for meeting `id`: invited to it, but not in
+ * it yet (neither a speaker nor added).
+ */
+export type Invited = { name: string; email: string | null }
+export type NameCandidate = { name: string; email: string | null; 
+/**
+ * "voice": the same voice has this name elsewhere; "invited".
+ */
+source: string }
+/**
+ * What Sokki proposes for one unnamed speaker, for the app.
+ */
+/**
+ * Another meeting where Sokki gave the same voice the same wrong name.
+ */
+export type SameGuess = { meeting_id: string; speaker: string; title: string; started_at: string; source_app: string | null; speech_s: number | null;
+/**
+ * The meeting's sound or the speaker's sample is still there.
+ */
+audio: boolean;
+/**
+ * Sokki gave the name (voice, call app, guest list); false for a name
+ * from before 2026-12-16 that nobody recorded, which the user may have
+ * typed: offered, but not ticked.
+ */
+guessed: boolean }
+/**
+ * How a speaker of a meeting got its name, for the chip and its card
+ * (design B "Sprecher korrigieren", Robin 16 Dec 2026).
+ */
+export type SpeakerNaming = { speaker: string;
+/**
+ * Who gave the name: "user", "me", "voice", "call_app", "guest_list";
+ * `None` for a placeholder and for names from before 2026-12-16.
+ */
+named_by: string | null;
+/**
+ * Whether the meeting's guest list has this person; `None` without a
+ * guest list or for a placeholder.
+ */
+invited: boolean | null;
+/**
+ * Which of the meeting's lists has this person, by the notes mail's
+ * rule (`mail::listed`): "invited" (the guest list) or "in_call" (the
+ * call's or the huddle's list); `None` when none does, and for a
+ * placeholder. A name Sokki gave someone on a list is no guess: no
+ * dotted line, no "Stimmt" (Robin, 17 Dec 2026).
+ */
+on_list: string | null;
+/**
+ * Meetings this person speaks in ("gilt überall, in 7 Meetings").
+ */
+meetings: number;
+/**
+ * Sokki keeps the person's voice ("Stimme merken").
+ */
+remembered: boolean;
+/**
+ * How long the speaker talks in this meeting, seconds.
+ */
+speech_s: number | null }
+export type SpeakerProposal = { speaker: string; candidates: NameCandidate[] }
+/**
+ * One voice on the Sprecher page.
+ */
+export type VoiceInfo = { id: string; name: string | null; is_user: boolean; meetings: number; 
+/**
+ * Meetings where the voice is still "Speaker N".
+ */
+unnamed: number; last: string; members: VoiceMember[]; emails: string[]; 
+/**
+ * Sokki keeps this voice (the person agreed) and recognises it.
+ */
+remembered: boolean; 
+/**
+ * When true, Sokki never sends meeting summaries by mail to this person.
+ */
+no_mail: boolean; suggestion: VoiceSuggestion | null; lines: VoiceLine[]; 
+/**
+ * The person's tags: automatic, their own, and their domain's.
+ */
+tags: PersonTagInfo[] }
+/**
+ * One tag of a person.
+ */
+export type PersonTagInfo = { tag: string; 
+/**
+ * "auto" (`internal`/`external` from the domain), "manual" or "domain".
+ */
+source: string; 
+/**
+ * The email domain behind an "auto" or "domain" tag.
+ */
+domain: string | null }
+/**
+ * A tag in use, for suggestions and the filter.
+ */
+export type KnownTag = { tag: string; 
+/**
+ * How many known people have it.
+ */
+people: number }
+/**
+ * "`tag` for everyone @`domain`?", asked after a person got a tag.
+ */
+export type DomainAsk = { domain: string; tag: string; 
+/**
+ * Other known people with an address there.
+ */
+others: string[] }
+/**
+ * A person's tags after a change, and the domain question if any.
+ */
+export type TagChange = { tags: PersonTagInfo[]; ask: DomainAsk | null }
+/**
+ * Something a voice said, to recognise it by.
+ */
+export type VoiceLine = { meeting_id: string; meeting_title: string; started_at: string; speaker: string; start_s: number; text: string; 
+/**
+ * The meeting's audio is still there, so the line can be played.
+ */
+audio: boolean }
+export type VoiceMember = { meeting_id: string; speaker: string }
+/**
+ * A name proposed for a voice, with why.
+ */
+/**
+ * What happened to a voice sample given to a person.
+ */
+export type VoiceSampleCheck = { learned: boolean; 
+/**
+ * The other person the voice is closer to; then nothing is learned.
+ */
+closer_to: string | null; 
+/**
+ * "learned", "closer", "short", "no_consent" or "no_profile".
+ */
+reason: string }
+export type VoiceSuggestion = { name: string; email: string | null; 
+/**
+ * Meetings of this voice the person was invited to.
+ */
+invited: number; 
+/**
+ * Meetings of this voice with a known guest list.
+ */
+of: number }
+export type VoicesPage = { 
+/**
+ * Voices with a name, and voices without one heard in 2+ meetings.
+ */
+voices: VoiceInfo[]; 
+/**
+ * Voices without a name heard in one meeting only (named there).
+ */
+once: number }
+export type MeetingNoteParts = { summary: string; transcript: string; 
+/**
+ * The person's own lines with Sokki's additions under them (the
+ * note's "Meine Notizen" section, Markdown), empty without notes.
+ */
+combined: string; 
+/**
+ * Where each point of `summary` was said: the transcript lines it
+ * comes from, found by word matching (`meeting_core::cite`). Points
+ * with no match are left out.
+ */
+cites: SummaryCite[] }
 /**
  * What the settings page shows for pairing.
  */
+/**
+ * The turn next to a hit, for context.
+ */
+export type Near = { speaker: string | null; start_ms: number | null; text: string }
+/**
+ * A piece of a passage's text: `hit` marks a matched word, so a wrong hit
+ * ("rat" in "Beratung") is plain to see.
+ */
+export type OtherMeeting = { id: string; title: string; started_at: string; 
+/**
+ * Places of the word itself.
+ */
+count: number; 
+/**
+ * Places of each heard form, in the order of [`WordPlaces::variants`]:
+ * the card adds only the ticked ones.
+ */
+variants: number[] }
+export type Part = { text: string; hit: boolean }
+export type Passage = { 
+/**
+ * `m:<id>@mm:ss`, `n:<id>@mm:ss`, `d:<id>`: what `sokki get` opens.
+ */
+cite: string; 
+/**
+ * `meeting`, `notes` or `dictation`.
+ */
+kind: string; 
+/**
+ * The meeting id (also for own notes), or the dictation's history id.
+ */
+source_ref: string; title: string | null; 
+/**
+ * The source's start, RFC 3339 local.
+ */
+date: string | null; started_ms: number | null; app: string | null; 
+/**
+ * From the meeting's start.
+ */
+start_ms: number | null; end_ms: number | null; speaker: string | null; person_id: string | null; 
+/**
+ * `true` only when the user gave or accepted the name, or it is the
+ * user; `false` for a placeholder like "Speaker 2" and for a name
+ * Sokki guessed (a known voice, the call app, the guest list).
+ */
+name_confirmed: boolean | null; 
+/**
+ * The recording was kept when the index last saw the meeting.
+ */
+has_audio: boolean | null; 
+/**
+ * Only `start_ms` from the note, no exact times (notes before 26.11.,
+ * KNOWN_ISSUES IX4): a jump lands near, not on, the minute.
+ */
+approx_time: boolean; parts: Part[]; before: Near | null; after: Near | null }
+/**
+ * Paths that appeared, changed or went away between two snapshots.
+ */
+export type Changes = { added: string[]; changed: string[]; removed: string[] }
+/**
+ * A folder or a note in the tree.
+ */
+export type Entry = { 
+/**
+ * Relative to the root, `/` between parts.
+ */
+path: string; dir: boolean; 
+/**
+ * Last change, ms since 1970 (0 when unknown).
+ */
+modified_ms: number }
+/**
+ * One result of [`Index::search`].
+ */
+export type Hit = { path: string; kind: HitKind; 
+/**
+ * 1-based line of a text hit.
+ */
+line: number | null; 
+/**
+ * The matching line (trimmed, at most ~160 characters) of a text hit.
+ */
+snippet: string | null }
+export type HitKind = 
+/**
+ * The note's name or folder matches.
+ */
+"name" | 
+/**
+ * A line of the note matches.
+ */
+"text"
+/**
+ * What the window needs to show the space.
+ */
+export type NotesSpace = { 
+/**
+ * The folder, absolute.
+ */
+root: string; 
+/**
+ * Its name, for the tree's header.
+ */
+name: string; entries: Entry[] }
+export type Passages = { query: string; passages: Passage[]; 
+/**
+ * All hits before `limit`.
+ */
+total: number; 
+/**
+ * Distinct sources among them.
+ */
+sources: number; took_ms: number; 
+/**
+ * For no results: which filter to drop, or what to type instead.
+ */
+hint: string | null }
+/**
+ * A person for the person filter.
+ */
+export type PersonOption = { person_id: string; name: string; is_me: boolean; meetings: number }
+/**
+ * One step of a topic's thread.
+ */
+export type Step = { 
+/**
+ * `first` (the earliest mention), `mention`, `decision`, `task`.
+ */
+role: string; passage: Passage; 
+/**
+ * For a decision or task: its line in the notes.
+ */
+item: string | null; 
+/**
+ * The decision's or task's turn was found by word matching, not
+ * confirmed (KNOWN_ISSUES IX1): a pointer to look at, not proof.
+ */
+pointer: boolean }
+export type Thread = { query: string; steps: Step[]; 
+/**
+ * Meetings the steps come from.
+ */
+meetings: number; took_ms: number }
 export type PairedPhone = { id: string; name: string; paired_at: string }
+/**
+ * Slack's state for Settings › Meetings (`meeting/slack.rs`).
+ */
+export type SlackStatus = { 
+/**
+ * Slack is set up in this build (the Slack app's client id is in).
+ */
+available: boolean; connected: boolean; 
+/**
+ * The workspace's name, when connected.
+ */
+team: string | null }
 export type PhoneLinkInfo = { enabled: boolean; running: boolean; 
 /**
- * "sokki1:<this Mac's key>:<code>": what the phone scans or pastes.
+ * "sokki1:<this Mac's key>:<code>": what the phone scans.
  */
 ticket: string; 
 /**
@@ -2362,13 +5674,50 @@ ticket: string;
  */
 qr_svg: string; code: string; phones: PairedPhone[] }
 /**
+ * One of the three choices on the "Your data" page.
+ */
+export type Choice = 
+/**
+ * "Share usage" (was "Help improve Sokki").
+ */
+"improve" | 
+/**
+ * "Send error reports".
+ */
+"errors" | 
+/**
+ * "Share all my recordings". Not offered since 4 Dec 2026.
+ */
+"support" | 
+/**
+ * "Share my texts": text only, never audio.
+ */
+"texts" | 
+/**
+ * "Also the sound of my dictations": dictations' audio (Opus) with
+ * their text, never meetings'.
+ */
+"dictation_audio" | 
+/**
+ * "Ask me when there's a buyer".
+ */
+"buyers" | 
+/**
+ * "Share my typos" (`crate::typo_share`).
+ */
+"typos"
+/**
  * What the "Your data" page shows.
  */
 export type VoiceDataStats = { 
 /**
- * "Help improve Sokki" is on.
+ * "Share usage" is on (was "Help improve Sokki").
  */
 improve: boolean; 
+/**
+ * "Send error reports" is on.
+ */
+errors: boolean; 
 /**
  * "Share all my recordings" is on.
  */
@@ -2377,6 +5726,14 @@ support: boolean;
  * "Ask me when there's a buyer" is on.
  */
 buyers: boolean; 
+/**
+ * "Share my texts" is on.
+ */
+texts: boolean; 
+/**
+ * "Also the sound of my dictations" is on.
+ */
+dictation_audio: boolean; 
 /**
  * The counter holds something of this install ("Delete what was shared").
  */
@@ -2389,7 +5746,15 @@ buyer: BuyerRequest | null;
 /**
  * Recordings uploaded so far, and their length.
  */
-donated_clips: number; donated_seconds: number }
+donated_clips: number; donated_seconds: number; 
+/**
+ * "Share my typos" is on.
+ */
+typos: boolean; 
+/**
+ * Typo pairs sent so far.
+ */
+typos_sent: number}
 /**
  * Someone wants data in a language; this Mac has `hours` of it.
  */
@@ -2464,15 +5829,115 @@ sha256: string | null } } |
  */
 "Local"
 export type ModelUnloadTimeout = "never" | "immediately" | "min_2" | "min_5" | "min_10" | "min_15" | "hour_1" | "sec_15"
+/**
+ * A bounty on the ticket just sent (Kopfgeld, Robin 16.12.2026), paid on
+ * sokki.org/sponsor/ in the browser.
+ */
+export type FeedbackBounty = { 
+/**
+ * 2, 5 or 10.
+ */
+euros: number; 
+/**
+ * "paying" (the page is open, Sokki waits for the payment), "paid"
+ * or "failed" (nothing arrived within 20 minutes).
+ */
+phase: string }
+/**
+ * A collected part, as shown and sent.
+ */
+export type FeedbackPart = { key: string; lines: string[]; 
+/**
+ * How many of the first lines the model named as belonging to the
+ * problem (log only).
+ */
+relevant: number }
+export type FeedbackPhase = "idle" | "collecting" | "ready" | "sending" | "sent"
+export type FeedbackReport = { title: string; summary: string; steps: string[] }
+export type FeedbackState = { phase: FeedbackPhase; 
+/**
+ * "bug" or "wish".
+ */
+kind: string; text: string; steps: FeedbackStep[]; report: FeedbackReport | null; 
+/**
+ * Why there is no report for a problem: "no_model" (none on this
+ * computer), "cloud" (only a cloud model, which sees nothing before
+ * the yes), "failed" (the model gave no usable answer).
+ */
+no_report: string | null; 
+/**
+ * The model that wrote the report.
+ */
+written_by: string; parts: FeedbackPart[]; supporter: FeedbackSupporter | null; user: FeedbackUser | null; 
+/**
+ * Euro cents given to Sokki so far: the supporter code's tier value
+ * plus the bounty credit. The progress bar toward Patron shows it.
+ */
+given: number; bounty: FeedbackBounty | null; 
+/**
+ * The report's number at Sokki ("F-7K2QX"), once sent.
+ */
+sent_ref: string | null; 
+/**
+ * Why sending failed, for the window.
+ */
+error: string | null }
+/**
+ * One step on the way, as the window shows it.
+ */
+export type FeedbackStep = { 
+/**
+ * "device", "setup", "settings", "notices", "log", "activity",
+ * "usage" or "report".
+ */
+key: string; state: StepState; 
+/**
+ * How many lines it found, or for "report" the model that writes it.
+ */
+count: number | null; detail: string | null }
+export type FeedbackSupporter = { 
+/**
+ * "supporter", "community" or "patron".
+ */
+tier: string; 
+/**
+ * "YYYY-MM".
+ */
+since: string }
+/**
+ * What a person who isn't a supporter shows instead (Robin 15.12.2026:
+ * everyone gets a badge). Its numbers are the "usage" part's, and go out
+ * only with it.
+ */
+export type FeedbackUser = { 
+/**
+ * "YYYY-MM" of the first start, or "" if unknown.
+ */
+since: string; meetings: number; 
+/**
+ * Hours recorded, meetings and dictations.
+ */
+hours: number }
 export type Notice = { code: NoticeCode; level: NoticeLevel; source: NoticeSource; 
 /**
  * What only Rust knows, such as a model name or a raw error.
  */
-detail: string | null }
+detail: string | null; 
+/**
+ * When the failure ends by itself (Unix seconds), such as a usage
+ * limit's reset; the frontend shows it in the person's time format.
+ */
+resets_at: number | null; 
+/**
+ * The one button that ends the problem, right in the notice
+ * (`crate::fix`, docs/design/fix-in-place.md).
+ */
+fix: Fix | null }
 /**
  * The frontend maps each code to its text in `src/lib/notices.ts`.
  */
-export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "PasteBlockedElevated" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed" | "MeetingStartFailed" | "MeetingStopFailed"
+export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "PasteBlockedElevated" | "PasteUnconfirmed" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed" | "MeetingStartFailed" | "MeetingStopFailed" | "HookFailed" | "HooksConfigInvalid" | "CliSignedOut" | "CliLimitReached" | "CliFailed" | "SummaryWaiting" | "ScreenNotRecorded" | "NotesNotSent" | "SlackNotPosted" | "ChatNoticeNotPosted" | "UpdateFailed"
+export type StepState = "waiting" | "running" | "done" | "skipped"
 export type NoticeLevel = 
 /**
  * Nothing came out, or Sokki can't do its job.
@@ -2487,7 +5952,7 @@ export type NoticeLevel =
  * overlay: a file job finishes while the user is doing something else, and
  * `Model` is a switch the user made in Settings or the tray.
  */
-export type NoticeSource = "dictation" | "file" | "model" | "meeting"
+export type NoticeSource = "dictation" | "file" | "model" | "meeting" | "hooks" | "screen" | "mail" | "slack" | "chat" | "update"
 export type NoticesChanged = { 
 /**
  * Every active notice, newest first.
@@ -2546,9 +6011,20 @@ export type RecordingPhase =
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type RecordingStateEvent = { phase: RecordingPhase }
 /**
+ * A rectangle in a pill window's page, in CSS pixels from its top left,
+ * as `getBoundingClientRect` gives it.
+ */
+export type Rect = { x: number; y: number; w: number; h: number }
+/**
  * A retired ONNX model found on disk.
  */
 export type RetiredModel = { id: string; name: string; size_mb: number; replacement_repo: string }
+/**
+ * What the pill says about the screen: macOS's picker is open, or what was
+ * chosen there ("window", "application", "display", with the app's name on
+ * macOS 15.2+). Empty when the main display is recorded without asking.
+ */
+export type ScreenChoice = { picking: boolean; kind: string | null; name: string | null }
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
 /**
@@ -2605,6 +6081,32 @@ export type SoundTheme = "marimba" | "pop" | "custom"
 /**
  * Why a done meeting's note has no summary although summaries are on.
  */
+/**
+ * One point of the summary and the transcript lines it comes from.
+ */
+export type SummaryCite = { 
+/**
+ * The point's line in `summary` (0-based, split on newlines).
+ */
+line: number; 
+/**
+ * The cited lines' indexes in `transcript` (split on newlines).
+ */
+lines: number[]; 
+/**
+ * Their start times in seconds, as in their "[mm:ss]" stamps.
+ */
+start_s: number[] }
+export type SummaryRedo = "running" | "done" | "failed"
+/**
+ * A pane of the computer's own settings that Sokki opens exactly
+ * (`x-apple.systempreferences:` on macOS, `ms-settings:` on Windows).
+ */
+export type SystemPane = "calendars" | 
+/**
+ * macOS: control of other apps (Apple Mail).
+ */
+"automation" | "microphone" | "screen_recording" | "accessibility"
 export type SummaryMissing = 
 /**
  * The language model wasn't ready; the summary is added once it is.
@@ -2642,7 +6144,17 @@ kind?: StreamWorkKind | null }
  * `committed` is the append-only, flicker-free prefix; `tentative` is the
  * volatile suffix the model may still rewrite.
  */
-export type StreamTextEvent = { committed: string; tentative: string }
+export type StreamTextEvent = { 
+/**
+ * Paragraphs the dictation cleanup has finished, shown before
+ * `committed` (`dictation_cleanup`); empty without the cleanup.
+ */
+cleaned?: string; committed: string; tentative: string; 
+/**
+ * The dictation cleanup runs: the raw words show dimmed and upright
+ * until they are cleaned, instead of italic.
+ */
+cleanup?: boolean }
 /**
  * Semantic kind of "working" phase, used to localize the spinner label.
  */
@@ -2729,7 +6241,12 @@ rendered: string | null;
 /**
  * "recording", "rendering", "ready" or "failed".
  */
-status: string; error: string | null }
+status: string; error: string | null; 
+/**
+ * The sound was taken out of the `.mp4` because the meeting's audio
+ * was deleted.
+ */
+muted?: boolean }
 /**
  * One recorded track in the video's folder.
  */
@@ -2743,6 +6260,39 @@ file: string;
  */
 first_us: number }
 
+export type WordPlace = { part: string; index: number }
+/**
+ * Where a word stands, for the correction card.
+ */
+export type WordPlaces = { 
+/**
+ * In this meeting: title (0 or 1), summary, transcript.
+ */
+title: number; summary: number; transcript: number; 
+/**
+ * Other meetings with the word, newest first.
+ */
+others: OtherMeeting[]; 
+/**
+ * The Mac's spell checker knows the word ("Kosten"): a common word,
+ * so the card changes only the clicked place unless asked.
+ */
+common_word: boolean; 
+/**
+ * Other forms the recognition wrote for the same word in this meeting
+ * ("Lumera", "Lu Mora" next to "Lumara"), most frequent first.
+ */
+variants: Variant[] }
+export type Variant = { word: string; 
+/**
+ * One letter, spaces or accents off: ticked on the card. Otherwise
+ * shown for the person to tick.
+ */
+sure: boolean; 
+/**
+ * Places in this meeting (title, summary, transcript).
+ */
+count: number }
 /** tauri-specta globals **/
 
 import {

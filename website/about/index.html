@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Why I built Sokki</title>
+<meta name="description" content="I wanted every meeting written down. Nothing I tried ticked all my boxes, so I built my own.">
+<link rel="canonical" href="https://sokki.org/about/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<meta property="og:title" content="Why I built Sokki">
+<meta property="og:description" content="I wanted every meeting written down. So I built my own.">
+<meta property="og:image" content="https://sokki.org/og.png">
+<meta property="og:url" content="https://sokki.org/about/">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+.sign { margin-top: 40px; color: var(--ink); }
+.name-note { margin-top: 56px; }
+</style>
+</head>
+<body>
+<header class="wrap nav">
+<a href="/" class="brand" aria-label="Sokki home">
+<svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true"><rect x="5" y="11" width="5" height="22" rx="2.5" fill="#ecedef"/><rect x="13" y="17" width="5" height="22" rx="2.5" fill="#ecedef"/><rect x="21" y="23" width="5" height="22" rx="2.5" fill="#ecedef"/><rect x="29.5" y="29" width="5" height="26" rx="2.5" fill="#8ab4ff"/><rect x="38" y="23" width="5" height="22" rx="2.5" fill="#ecedef"/><rect x="46" y="17" width="5" height="22" rx="2.5" fill="#ecedef"/><rect x="54" y="11" width="5" height="22" rx="2.5" fill="#ecedef"/></svg>
+Sokki</a>
+<nav class="links" aria-label="Main"><a href="/privacy/" class="hide-sm">Privacy</a><a href="/github" class="btn star"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>Star on GitHub</a></nav>
+</header>
+
+<main class="wrap narrow prose" style="padding-top: 96px">
+<p class="eyebrow">About</p>
+<h1 class="display">Why I built Sokki.</h1>
+
+<p style="margin-top: 48px">I wanted every meeting written down. Notes and the full transcript, because that's the best context I can give an LLM.</p>
+<p>I tried Fathom. Loved it, for a while. Then hosts left its bot in the waiting room too often, or there were other issues. And a spontaneous huddle? Set up the bot first. Quite annoying via Fathom.</p>
+<p>So I tried Granola. No bot, perfect for quick calls and spontaneous in-person meetings. But on the free tier I only got the transcripts of the last 30 days. And the transcript is the part I actually need.</p>
+<p>I stumbled upon Superwhisper, which runs open-source models locally on the Mac. I moved my meetings there. A few calls later my free words were gone, and Parakeet was locked. An open-source model, running on my own Mac. For software that is super simple to build yourself.</p>
+<p>That annoyed me hard.</p>
+<p>There had to be an open-source app that does all of this. I went looking. <a href="https://github.com/cjpais/Handy">Handy</a>: brilliant dictation, nothing else. VoiceInk: dictation only. Meetily: meetings, but who-said-what is paid. OpenWhispr: both, but the free tier counts your hours. Muesli: so close, but no speaker names yet. Every one ticked some of my boxes. None ticked all of them.</p>
+<p>So I built my own. The way I wanted it.</p>
+
+<h2 class="title">Free and open source.</h2>
+<p>At its heart is Parakeet, NVIDIA's open-source model for speech-to-text. Hold a key, talk, let go, and the text is there.</p>
+<p>Sokki is open source, on <a href="/github">GitHub</a>, and it will always stay free. I will ask you to support it, with a one-time <a href="/sponsor/">supporter licence</a>. Don't hate me for it. Building this burns through a lot of tokens, and tokens are expensive.</p>
+<p>Have a go, and tell me what you like, what you don't, and what's missing for you: <a href="mailto:hello@sokki.org">hello@sokki.org</a>. I know what it's like when a tool almost fits.</p>
+
+<p class="sign">Robin</p>
+
+<p class="caption name-note">Sokki (速記, sokki) is Japanese for shorthand: 速, fast, and 記, to write down. Japan's first shorthand school opened in 1882 to record the coming parliament. Its upper house kept human shorthand writers for 134 years, until February 2024. Speech recognition took over.</p>
+
+<div class="buttons" style="margin-top: 48px">
+<a class="btn primary" href="/get/">Get Sokki</a>
+<a class="btn" href="/github">View on GitHub</a>
+</div>
+</main>
+
+<footer class="footer">
+<div class="wrap">
+<span>Sokki (速記): Japanese for shorthand. Built on <a href="https://github.com/cjpais/Handy">Handy</a>.</span>
+<nav aria-label="Footer"><a href="/terms/">Terms</a><a href="/terms/#refunds">Refunds</a><a href="/privacy/">Privacy</a><a href="/changelog/">Changelog</a><a href="mailto:hello@sokki.org">hello@sokki.org</a><a href="/impressum/">Impressum</a></nav>
+</div>
+</footer>
+</body>
+</html>

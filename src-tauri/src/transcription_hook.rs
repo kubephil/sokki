@@ -13,6 +13,13 @@ use tokio::process::Command;
 /// Hung hooks are killed so they can't leave the pipeline stuck in "transcribing".
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Whether the user set up a hook.
+pub fn present(app: &AppHandle) -> bool {
+    crate::portable::app_data_dir(app)
+        .map(|d| d.join("hooks").join("transcription").is_file())
+        .unwrap_or(false)
+}
+
 /// Returns the hook's output, or `text` unchanged if there's no hook or it
 /// fails. Dropping the future kills the hook, so callers can cancel it.
 pub async fn apply(app: &AppHandle, text: String) -> String {
@@ -31,12 +38,19 @@ pub async fn apply(app: &AppHandle, text: String) -> String {
 }
 
 async fn run(hook: &Path, text: &str) -> anyhow::Result<String> {
-    let mut child = Command::new(hook)
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(hook);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // Windows: a .cmd/.bat hook gets no console window of its own (Sokki
+    // has none to share, so each dictation would flash one).
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
 
     // Write input while reading output so neither side blocks on a full pipe.
     // Write errors are ignored: a hook may exit without reading its input.

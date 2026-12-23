@@ -1,4 +1,4 @@
-//! Meeting notes (macOS): record, then turn the recording into a Markdown note.
+//! Meeting notes (macOS, Windows): record, then turn the recording into a Markdown note.
 //!
 //! Recording (from Mandy, MIT): the microphone and, unless in microphone-only
 //! mode, the system audio are written to separate FLAC files in the meeting's
@@ -12,33 +12,68 @@
 //!
 //! Dictation has its own recorder and state; this module shares none of them.
 
-#[cfg(target_os = "macos")]
+#[cfg(meetings)]
+pub mod auto;
+#[cfg(meetings)]
+pub mod before_hooks;
 pub mod calendar;
+#[cfg(meetings)]
+pub mod call_roster;
+#[cfg(meetings)]
+pub mod call_speakers;
 pub mod chat_notice;
 pub mod detect;
 pub mod diarize_worker;
+pub mod early;
+#[cfg(meetings)]
+pub mod fix_word;
 pub mod flac;
-#[cfg(target_os = "macos")]
+#[cfg(meetings)]
+pub mod gcal_account;
+#[cfg(meetings)]
 pub mod gmail_account;
 pub mod indicator;
+#[cfg(meetings)]
+pub mod join_front;
 pub mod keep_awake;
 pub mod live;
-#[cfg(target_os = "macos")]
+#[cfg(meetings)]
 pub mod mail;
 pub mod memguard;
 pub mod mic;
+pub mod name_check;
 #[cfg(target_os = "macos")]
-mod notify_macos;
+pub(crate) mod notify_macos;
+#[cfg(target_os = "windows")]
+pub(crate) mod notify_windows;
+pub mod own_notes;
+#[cfg(meetings)]
+pub mod people_tags;
 pub mod phone_link;
+pub mod phone_live;
+pub mod preload;
+#[cfg(meetings)]
+pub mod present;
 pub mod priority;
 pub mod process;
 pub mod prompt;
 pub mod pull;
 pub mod rate;
+#[cfg(meetings)]
+pub mod reminder;
 pub mod sample;
+pub mod silence;
+pub mod slack;
 pub mod store;
+pub mod stream_worker;
+#[cfg(meetings)]
+pub mod summary_names;
+pub mod summary_redo;
 pub mod system_tap;
 pub mod title;
+pub mod voice_types;
+#[cfg(meetings)]
+pub mod voices;
 
 use anyhow::{bail, Context, Result};
 use mic::{MicCapture, MicRecording};
@@ -52,6 +87,22 @@ use tauri_specta::Event;
 pub use crate::commands::meeting::MeetingChanged;
 
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+
+/// Opens a link in the default browser: `open` on macOS, the shell
+/// (`ShellExecuteW`) on Windows.
+pub fn open_link(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(std::io::Error::other)
+    }
+}
 
 /// Live input levels (RMS, f32 bits) of the running meeting, for the
 /// recording indicator. Written by the capture threads, read by its ticker.
@@ -171,13 +222,23 @@ impl MeetingManager {
         SYSTEM_FIRST_US.store(0, std::sync::atomic::Ordering::Relaxed);
         SYSTEM_SOUND_US.store(0, std::sync::atomic::Ordering::Relaxed);
         SYSTEM_CALLBACK_US.store(0, std::sync::atomic::Ordering::Relaxed);
+        silence::reset();
         // System audio first: it is the step that can fail on permission.
         // Without it the meeting still records the microphone.
         let mut warnings = Vec::new();
         // Asked before the captures start, so the first samples go in too.
         let with_system = system_tap::is_supported() || sample::active();
         let live = app.and_then(|app| live::Live::start(app, with_system, dir));
-        let tee = |track| live.as_ref().map(|l| l.tee(track));
+        // Each writer feeds the live transcript and the silence hint.
+        let tee = |track| {
+            let watch = match track {
+                meeting_core::TrackKind::Mic => {
+                    silence::tee(&silence::MIC_SPEECH_US, Some(&silence::MIC_SOUND_US))
+                }
+                meeting_core::TrackKind::System => silence::tee(&silence::SYSTEM_SPEECH_US, None),
+            };
+            Some(silence::both(live.as_ref().map(|l| l.tee(track)), watch))
+        };
         let system_begun = std::time::Instant::now();
         let system = match SystemAudioCapture::start(
             dir.join(SYSTEM_FILE),
@@ -252,10 +313,39 @@ impl MeetingManager {
         self.lock().as_ref().map(|m| m.meeting_id.clone())
     }
 
+    /// The microphone the running meeting records from right now.
+    pub fn mic_name(&self) -> Option<String> {
+        self.lock().as_ref().and_then(|m| m.mic.device_name())
+    }
+
+    /// Moves the running meeting to another microphone (by name), for the
+    /// rest of the recording. The file goes on; the switch takes about a
+    /// second (the supervisor's tick).
+    pub fn switch_mic(&self, name: &str) -> Result<()> {
+        match self.lock().as_ref() {
+            Some(m) => {
+                m.mic.prefer(name);
+                Ok(())
+            }
+            None => bail!("No meeting is being recorded."),
+        }
+    }
+
     /// What the running meeting's live transcript has heard so far.
     pub fn heard(&self) -> Option<sokki_engine::live::Heard> {
         self.lock()
             .as_ref()
+            .and_then(|m| m.live.as_ref())
+            .map(|l| l.heard())
+    }
+
+    /// What meeting `id`'s live transcript has heard so far; `None` unless
+    /// `id` is the meeting recording now, so a page never shows another
+    /// meeting's text.
+    pub fn heard_for(&self, id: &str) -> Option<sokki_engine::live::Heard> {
+        self.lock()
+            .as_ref()
+            .filter(|m| m.meeting_id == id)
             .and_then(|m| m.live.as_ref())
             .map(|l| l.heard())
     }
@@ -283,6 +373,46 @@ pub fn start_meeting(
         let _ = discard_meeting(app);
     }
     start_meeting_as(app, source_app, false)
+}
+
+/// "Aufnahme starten" in a note without a recording: a meeting starts at
+/// once, the note's lines move into it, and the note goes; a title the
+/// person typed stays. Returns the meeting's id.
+pub fn start_meeting_from_note(
+    app: &AppHandle,
+    note_id: &str,
+) -> std::result::Result<String, String> {
+    let store = app.state::<Arc<MeetingStore>>().inner().clone();
+    let note = store
+        .get(note_id)
+        .filter(|r| r.note_only)
+        .ok_or("Note not found")?;
+    let id = start_meeting(app, None)?;
+    let Some(meeting) = store.get(&id) else {
+        return Ok(id);
+    };
+    if let Err(e) = own_notes::move_lines(&store, note_id, &meeting) {
+        // The note stays, so nothing typed is lost.
+        log::warn!("Moving note {note_id} into meeting {id} failed: {e:#}");
+        return Ok(id);
+    }
+    if note.title_by_hand {
+        if let Some(t) = note.title.clone() {
+            let _ = store.update(&id, |r| {
+                r.title = Some(t);
+                r.title_by_hand = true;
+                r.title_provisional = false;
+            });
+        }
+    }
+    if let Err(e) = store.remove(note_id) {
+        log::warn!("Removing note {note_id} after its move failed: {e:#}");
+    }
+    log::info!("Note {note_id} became meeting {id}");
+    emit_changed(app, note_id);
+    emit_changed(app, &id);
+    crate::local_index::refresh(app);
+    Ok(id)
 }
 
 /// Starts a meeting; `sample` marks the sample meeting ([`sample`]).
@@ -318,13 +448,27 @@ pub(crate) fn start_meeting_as(
         note_path: None,
         speakers: Vec::new(),
         warnings,
+        warning_fixes: Default::default(),
         summary_missing: None,
         audio_deleted: false,
+        samples_until: None,
+        keep_audio: false,
         online: None,
         title_by_hand: false,
         title_provisional: false,
         sample,
         mailed: None,
+        note_only: false,
+        summary_model: None,
+        name_fixes: Vec::new(),
+        summary_updating: false,
+        mail_at: None,
+        mail_held: false,
+        mail_wanted: false,
+        post_held: false,
+        present: Vec::new(),
+        mail_confirmed: Vec::new(),
+        summary_redo: None,
     };
     if let Err(e) = store.insert(record) {
         log::warn!("Saving the meeting record failed: {e:#}");
@@ -332,6 +476,7 @@ pub(crate) fn start_meeting_as(
     if let Some(heard) = meetings.heard() {
         title::spawn_provisional(app.clone(), meeting_id.clone(), heard);
     }
+    preload::spawn(app.clone(), meeting_id.clone());
     notices::clear(app, NoticeSource::Meeting);
     indicator::show(app);
     indicator::start_ticker(app);
@@ -355,6 +500,12 @@ pub(crate) fn start_meeting_as(
     if !sample {
         detect::recording_started(app, &meeting_id);
     }
+    // Its hooks run at once, next to the recording (the sample fires none).
+    crate::hooks::meeting_event(
+        app,
+        sokki_engine::hooks::event::MEETING_STARTED,
+        &meeting_id,
+    );
     Ok(meeting_id)
 }
 
@@ -370,13 +521,18 @@ pub fn discard_meeting(app: &AppHandle) -> std::result::Result<String, String> {
         Ok(r) => r,
         Err(e) => return Err(raise_failure(app, NoticeCode::MeetingStopFailed, &e)),
     };
-    #[cfg(target_os = "macos")]
+    // No summary for it: a model loaded for one is stopped.
+    if !process::busy() {
+        sokki_engine::llm::drop_preloaded();
+    }
     {
         crate::video::on_meeting_stopped(app, &meeting_id, duration);
         crate::video::delete_for_meeting(&meeting_id);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = duration;
+    // Its `meeting.started` hooks get their end: it left the list.
+    if let Some(r) = store.get(&meeting_id) {
+        crate::hooks::meeting_event_for(sokki_engine::hooks::event::MEETING_DELETED, &r);
+    }
     if let Err(e) = store.remove(&meeting_id) {
         log::warn!("Meeting {meeting_id}: deleting the discarded recording failed: {e:#}");
     }
@@ -407,7 +563,6 @@ pub fn stop_meeting(app: &AppHandle) -> std::result::Result<String, String> {
         let _ = std::fs::write(store.audio_dir(&meeting_id).join(TIMING_FILE), text);
     }
     // A screen video recorded with this meeting: finish it, start its render.
-    #[cfg(target_os = "macos")]
     crate::video::on_meeting_stopped(app, &meeting_id, duration);
     let mut tracks = Vec::new();
     if recording.mic.frames > 0 {
@@ -453,7 +608,7 @@ pub fn stop_meeting(app: &AppHandle) -> std::result::Result<String, String> {
         r.warnings.extend(warnings);
         r.status = if tracks.is_empty() {
             MeetingStatus::Failed {
-                error: "Nothing was recorded.".into(),
+                error: store::NOTHING_RECORDED.into(),
             }
         } else {
             MeetingStatus::Processing {
@@ -462,10 +617,33 @@ pub fn stop_meeting(app: &AppHandle) -> std::result::Result<String, String> {
             }
         };
     });
+    if tracks.is_empty() {
+        // No audio at all (the microphone never delivered): nothing to keep
+        // or process. Robin (2026-11-29): the note "should not stay around
+        // as trash". `process::no_speech` drops it as it does a silent one.
+        log::warn!("Meeting {meeting_id}: nothing was recorded on any track");
+        if let Some(record) = store.get(&meeting_id) {
+            if let Err(e) = process::no_speech(app, &store, &record) {
+                log::warn!("Meeting {meeting_id}: removing the empty recording failed: {e:#}");
+            }
+        }
+    }
+    // The page shows what was heard until the real transcript stands; set
+    // before the event, so a page that reloads on it finds it.
+    if !tracks.is_empty() {
+        if let Some(live) = &recording.live {
+            early::set_live(&meeting_id, &live.heard().lines());
+        }
+    }
     emit_changed(app, &meeting_id);
     notices::clear(app, NoticeSource::Meeting);
     if !tracks.is_empty() {
         process::spawn(app.clone(), meeting_id.clone(), recording.live);
+        crate::hooks::meeting_event(
+            app,
+            sokki_engine::hooks::event::MEETING_RECORDED,
+            &meeting_id,
+        );
     }
     log::info!(
         "Meeting {meeting_id} stopped in {} ms",
@@ -477,7 +655,6 @@ pub fn stop_meeting(app: &AppHandle) -> std::result::Result<String, String> {
 /// At quit: closes a running recording so its FLAC files are complete and
 /// marks it for processing at the next launch (`resume_interrupted`).
 pub fn finalize_on_exit(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
     crate::video::finalize_on_exit(app);
     let meetings = app.state::<Arc<MeetingManager>>();
     if !meetings.is_recording() {
@@ -524,7 +701,7 @@ pub const MIC_PROBLEM: &str =
 /// The meeting card's line when system audio could not be recorded.
 pub fn system_audio_warning() -> String {
     format!(
-        "Only the microphone was recorded. To record calls too, allow System Audio Recording for {} in System Settings → Privacy & Security.",
+        "Only the microphone was recorded. To record calls too, allow system audio recording for {}.",
         crate::brand::app_name()
     )
 }
@@ -590,13 +767,27 @@ mod resume_tests {
             note_path: None,
             speakers: vec![],
             warnings: vec!["The app quit during this meeting; the recording ends there.".into()],
+            warning_fixes: Default::default(),
             summary_missing: None,
             audio_deleted: false,
+            samples_until: None,
+            keep_audio: false,
             online: None,
             title_by_hand: false,
             title_provisional: false,
             sample: false,
             mailed: None,
+            note_only: false,
+            summary_model: None,
+            name_fixes: Vec::new(),
+            summary_updating: false,
+            mail_at: None,
+            mail_held: false,
+            mail_wanted: false,
+            post_held: false,
+            present: Vec::new(),
+            mail_confirmed: Vec::new(),
+            summary_redo: None,
         }
     }
 

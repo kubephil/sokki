@@ -2,9 +2,17 @@
 //!
 //!     sokki-typos <tables dir> <lexicon dir> fixes   < text     one line per fix: start, typed, fix
 //!     sokki-typos <tables dir> <lexicon dir> words   < lines    "prev words<TAB>word" -> fix or empty
+//!     sokki-typos <tables dir> <lexicon dir> known   < words    1 if a word (nothing to learn), else 0
+//!     sokki-typos <tables dir> <lexicon dir> english < words    1 if an English word in German form
+//!     sokki-typos <tables dir> <lexicon dir> zipf    < words    how common each word is (zipf)
 //!     sokki-typos <tables dir> <lexicon dir> report <journal dir> [--examples]
 //!         What Sokki would have fixed in the "Keep what I write" journal, per app: counts only;
 //!         --examples also prints each fix (the user's own text: never into a report or commit).
+//!
+//! SOKKI_TYPOS_KEYBOARD sets the letter keys (`Typos::set_keyboard`): "qwerty", "qwertz" (the
+//! default, the phone's), or three rows separated by spaces.
+//! SOKKI_TYPOS_PERSONAL=<file>: the user's Vocabulary, one word per line: never changed, and a fix
+//! for a typo one slip away; with SOKKI_TYPOS_NO_TARGETS set, only never changed (the model before 26.11.2026).
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::io::{BufRead, Read, Write};
@@ -18,13 +26,52 @@ fn main() {
         std::process::exit(2);
     }
     let t0 = Instant::now();
-    let typos = match sokki_typos::Typos::load(Path::new(&args[1]), Path::new(&args[2])) {
+    let mut typos = match sokki_typos::Typos::load(Path::new(&args[1]), Path::new(&args[2])) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    if let Ok(k) = std::env::var("SOKKI_TYPOS_KEYBOARD") {
+        let rows: Vec<&str> = match k.as_str() {
+            "qwerty" => vec!["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+            "qwertz" => vec!["qwertzuiopü", "asdfghjklöä", "yxcvbnm"],
+            k => k.split(' ').collect(),
+        };
+        typos.set_keyboard(&rows);
+    }
+    // the user's own words, one per line (as the Mac app gives autocorrect its Vocabulary)
+    if let Ok(p) = std::env::var("SOKKI_TYPOS_PERSONAL") {
+        let words = std::fs::read_to_string(&p).unwrap_or_default();
+        let words: Vec<String> = words
+            .lines()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect();
+        typos.lexicon.set_personal(words.iter().cloned());
+        if std::env::var("SOKKI_TYPOS_NO_TARGETS").is_err() {
+            typos.lexicon.set_targets(words);
+        }
+    }
+    // SOKKI_TYPOS_RULES: the 3.12.2026 rules to use, comma separated (shift, denglish, near, boundary, irgend, last, giver, spelling, bold, double), or
+    // "none" for the model before them; all when unset
+    if let Ok(r) = std::env::var("SOKKI_TYPOS_RULES") {
+        let on: Vec<&str> = r.split(',').map(str::trim).collect();
+        typos.rules = sokki_typos::Rules {
+            shift_slip: on.contains(&"shift"),
+            denglish: on.contains(&"denglish"),
+            near_common: on.contains(&"near"),
+            boundary: on.contains(&"boundary"),
+            irgend: on.contains(&"irgend"),
+            last_letter: on.contains(&"last"),
+            boundary_giver: on.contains(&"giver"),
+            sentence_spelling: on.contains(&"spelling"),
+            bold_nonword: on.contains(&"bold"),
+            double_letter: on.contains(&"double"),
+        };
+    }
     eprintln!("loaded in {} ms", t0.elapsed().as_millis());
     let out = std::io::stdout();
     let mut out = out.lock();
@@ -57,6 +104,27 @@ fn main() {
                     at(0.95),
                     at(1.0)
                 );
+            }
+        }
+        "known" => {
+            // one word per line -> 1 if it is a word (no new word, no typo), else 0
+            for line in std::io::stdin().lock().lines() {
+                let w = line.unwrap();
+                writeln!(out, "{}", u8::from(typos.is_word(w.trim()))).unwrap();
+            }
+        }
+        "zipf" => {
+            // one word per line -> how common it is (zipf, 0 = not in the table)
+            for line in std::io::stdin().lock().lines() {
+                let w = line.unwrap();
+                writeln!(out, "{:.2}", typos.zipf(w.trim())).unwrap();
+            }
+        }
+        "english" => {
+            // one word per line -> 1 if an English word in a German form (nothing to learn)
+            for line in std::io::stdin().lock().lines() {
+                let w = line.unwrap();
+                writeln!(out, "{}", u8::from(typos.english_word(w.trim()))).unwrap();
             }
         }
         "report" => {

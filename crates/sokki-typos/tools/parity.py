@@ -1,12 +1,23 @@
 """Sokki: check the Mac's Rust typo model gives the same answer as the phone's Python twin.
 
-Runs both on every word of Robin's own writing (~/sokki-typing-data, private: nothing from it is
+Runs both on every word of Robin's own writing (eval set maintainer-typing, private: nothing from it is
 written outside a temp dir) and on samples of the public typing sets, each word with the three
 words before it in its sentence, the next word unknown (as when a word is committed).
 
     cargo build --release --features cli   (in crates/sokki-typos)
     ~/.cache/sokki-eval-venv/bin/python crates/sokki-typos/tools/parity.py <sokki-typos binary>
 Prints how many answers differ, and the first few that do (to the terminal only).
+
+Since 26 Nov 2026 the Rust model differs on purpose: the fixes for German capitals in English
+sentences ("an option", "in these cases"), "-t" after a t-stem ("justt") and the Bloom filter
+cross-check in compound repair went into Rust only (docs/research/mac-autocorrect-2026-11.md).
+Measured then: about 150 of 47,494 words of Robin's text, 17 of 4,000 in typing37k and in 136m.
+Also Rust only since the evening of 26 Nov 2026: British -ise spellings count as English words, and
+a word with no candidate one slip away gets the dictionary's common words two slips away. With the
+phone's QWERTZ (the default; the Mac sets its own keys with `set_keyboard`): 152 of 47,494, 22 and
+31 of 4,000. Rust only since 22 Dec 2026: one letter of a double left out (solte, kanst) and words
+cut off after an umlaut (fü), `Rules::double_letter` and `Rules::last_letter`
+(docs/research/typing-truth-2026-12.md). Until the Python twin gets them too, read a difference here against that list.
 SPDX-License-Identifier: GPL-3.0-only
 """
 import json
@@ -20,9 +31,8 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 TOOLS = os.path.join(ROOT, "mobile", "keyboard", "tools")
 sys.path.insert(0, TOOLS)
 import typo_model as tm  # noqa: E402
+import evals  # noqa: E402
 import robin_eval as re_  # noqa: E402
-
-D = re_.D
 
 
 def samples():
@@ -30,7 +40,7 @@ def samples():
     for w, _, _, prevs in toks + jtoks:
         yield "robin", w, prevs
     for name in ("typing37k", "136m"):
-        for x in re_.sample(D + f"public/{name}-ctx.jsonl", 1500, 2500):
+        for x in re_.sample(evals.path(name, f"{name}-ctx.jsonl"), 1500, 2500):
             prevs = ([tm.BOS] + x["prev"])[-3:] if len(x["prev"]) < 8 else x["prev"][-3:]
             yield name, x["typed"], prevs
 
