@@ -1,4 +1,6 @@
-//! Where Sokki keeps things, following the XDG base directories.
+//! Where Sokki keeps things, following the XDG base directories (Linux;
+//! on the Mac and Windows only the socket is used here, see `mac.rs`).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::PathBuf;
 
@@ -38,15 +40,36 @@ pub fn voice_profiles() -> PathBuf {
     data_dir().join("voice-profiles.json")
 }
 
-/// `$XDG_RUNTIME_DIR/sokki/sokki.sock`
+/// `$XDG_RUNTIME_DIR/sokki/sokki.sock` (Linux), `<data folder>/sokki.sock`
+/// (macOS, Windows).
 pub fn socket() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("sokki-{}", unsafe { libc::getuid() })));
-    runtime.join("sokki/sokki.sock")
+    // The Mac and Windows: in the installed app's data folder
+    // (`SOKKI_DATA_DIR` for a test app), unless `SOKKI_SOCKET` says otherwise.
+    #[cfg(app_host)]
+    if std::env::var_os("SOKKI_SOCKET").is_none_or(|s| s.is_empty()) {
+        return crate::mac::data_dir().join("sokki.sock");
+    }
+    sokki_api::socket_path()
 }
 
 /// Expands a leading `~/`.
 pub fn expand(path: &str) -> PathBuf {
     sokki_engine::process::expand_home(path)
+}
+
+/// This program's path. After a package update replaced the file, Linux
+/// shows the running binary as "/usr/bin/sokki (deleted)"; the new one is
+/// at the same path, and that is what helpers (the worker, a notification's
+/// button) should start.
+pub fn own_exe() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(p) => {
+            let s = p.to_string_lossy();
+            match s.strip_suffix(" (deleted)") {
+                Some(base) => PathBuf::from(base),
+                None => p,
+            }
+        }
+        Err(_) => PathBuf::from("sokki"),
+    }
 }

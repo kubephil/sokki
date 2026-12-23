@@ -8,12 +8,13 @@ pub mod utils;
 pub mod vad;
 
 pub use audio::{
-    decode_audio_file, list_output_devices, read_wav_samples, save_wav_file, verify_wav_file,
-    CaptureSink, CaptureVad, VadPolicy,
+    decode_audio_file, decode_audio_span, list_output_devices, read_wav_samples, save_wav_file,
+    verify_wav_file, CaptureSink, CaptureVad, VadPolicy,
 };
 pub use lang_id::detect_output_language;
 pub use text::{
-    apply_custom_words, normalize_transcription_output, remove_filler_words, OutputLanguageEvidence,
+    apply_custom_words, apply_heard_as, normalize_transcription_output, remove_filler_words,
+    swap_words, OutputLanguageEvidence,
 };
 pub use utils::get_cpal_host;
 pub use vad::{EarshotVad, SileroVad, SpeechScorer, VoiceActivityDetector};

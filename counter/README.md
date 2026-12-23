@@ -10,7 +10,10 @@ A tiny Cloudflare Worker behind Sokki's **Your data** page:
 - With **Help improve** on, an install sends one report a day
   (`POST /usage`): usage counts, problems from the log (quoted words and
   paths blanked), the Mac's model, chip, memory, disk, macOS version and
-  region; also setup steps, feature counts, settings switches,
+  region; also setup steps, feature counts (e.g. the Aufgaben page:
+  `tasks_opened`, `task_ticked`, `tasks_clean_slate`,
+  `task_handed_off_claude`/`_codex`, `tasks_turned_off`,
+  `tasks_new_nothing`/`_claude`/`_codex`), settings switches,
   crashes and speed (`usage` in the report, from the app's `usage.rs`).
   Never names, audio or anyone's words. One row per install and day.
   The counter passes each report on to **PostHog EU** (project 367071, the
@@ -24,6 +27,25 @@ A tiny Cloudflare Worker behind Sokki's **Your data** page:
   ids wait and the hourly cron retries. Only reports with the `usage` part
   (apps whose "What's shared" names PostHog) are relayed; older apps'
   reports stay in D1 only. Tests: `node --test counter/test/counter.test.mjs`.
+  Dashboard "Sokki app" in PostHog: `python3 counter/posthog-dashboard.py`
+  (recreates it; key in `~/.config/posthog/personal.key`).
+- With **Share my typos** on, an install sends word pairs once a day (`POST /typos`, at most
+  200 a call): typed, meant, the kind of slip, what decided it (word judge, fix kept, fix undone,
+  fix not made), language, keyboard layout and the word before. Letters only, never a sentence;
+  the app sends only dictionary words, no names. One row per pair and day (D1 `typos`), a
+  repeated pair once with its count `n`; at most `KV_TYPO_ROWS_BUDGET` rows a day (default
+  30,000, D1's free plan writes 100,000), beyond it "try later". `/forget` deletes them. Tests:
+  `node --test counter/test/typos.test.mjs`.
+- **Launch numbers:** the hourly cron also works out the launch cockpit's
+  totals from PostHog and GitHub (`src/launch.js`, secret
+  `POSTHOG_QUERY_KEY`) and serves them at `GET /launch-metrics` (public JSON,
+  totals only); `GET /cockpit` draws them (unlisted, noindex). See
+  `docs/launch-cockpit.md`. Tests: `node --test counter/test/launch.test.mjs`.
+- **App pings:** the app reads `GET /total` a minute after start and every 6
+  hours. A read with the app's user agent (`ureq/…`) sends one `app_ping` to
+  PostHog under the fixed id `sokki-app`, with nothing from the request (no
+  IP, no number made from it): a plain count per day, also from apps with
+  updates off. Browsers aren't counted. Tests: `node --test counter/test/ping.test.mjs`.
 - "I'm interested" on a buyer message sends the id, the message's id, the
   language and the matching hours (`POST /interest`).
 - With **Share all my recordings** on, an install uploads every recording of
@@ -37,7 +59,8 @@ A tiny Cloudflare Worker behind Sokki's **Your data** page:
   R2, whose first 10 GB are free; 900 MB with KV only).
 - **Moving to R2**: once `FILES` is bound, new uploads go to R2 and the hourly
   cron moves the older files over from KV, 100 per run within the KV delete
-  budget, then stops (`cache` key `kv_moved`). Deletes in R2 are free and go
+  budget, then stops (`cache` key `kv_moved`, set 26.11.); from then on
+  the counter doesn't touch KV at all. Deletes in R2 are free and go
   1,000 per call, so "Delete what was shared" finishes in the request.
 - **Tell me about paid recording tasks** sends the id and the languages of the
   user's own recordings (`POST /tasks`); unticking removes it. See who ticked it:

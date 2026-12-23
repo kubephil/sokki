@@ -144,6 +144,9 @@ const settingUpdaters: {
     commands.changeOverlayPositionSetting(value as string),
   debug_mode: (value) => commands.changeDebugModeSetting(value as boolean),
   custom_words: (value) => commands.updateCustomWords(value as string[]),
+  keep_what_i_write: (value) =>
+    commands.changeKeepWhatIWriteSetting(value as boolean),
+  learn_words: (value) => commands.changeLearnWordsSetting(value as boolean),
   word_correction_threshold: (value) =>
     commands.changeWordCorrectionThresholdSetting(value as number),
   paste_delay_ms: (value) =>
@@ -203,8 +206,14 @@ const settingUpdaters: {
     commands.changeFillerWordRemovalEnabledSetting(value as boolean),
   dictation_cleanup_enabled: (value) =>
     commands.changeDictationCleanupSetting(value as boolean),
+  dictation_cleanup_cli: (value) =>
+    commands.changeDictationCleanupCliSetting(value as boolean),
+  dictation_cleanup_cli_model: (value) =>
+    commands.changeDictationCleanupCliModelSetting(value as string),
   autocorrect_enabled: (value) =>
     commands.changeAutocorrectSetting(value as boolean),
+  autocorrect_add_words: (value) =>
+    commands.changeAutocorrectAddWordsSetting(value as boolean),
   chinese_script: (value) =>
     commands.changeChineseScriptSetting(value as ChineseScript),
   show_tray_icon: (value) =>

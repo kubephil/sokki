@@ -36,6 +36,7 @@ import { AudioPlayer, AudioPlayerGroup } from "../../ui/AudioPlayer";
 import { copyToClipboard } from "./clipboard";
 import { useFileReadsStore, type FileRead } from "./transcribeFiles";
 import { Page, PageHeader } from "../sokki/parts";
+import { FixWordLayer } from "../meetings/FixWord";
 
 const IconButton: React.FC<{
   onClick: () => void;
@@ -49,8 +50,8 @@ const IconButton: React.FC<{
     disabled={disabled}
     className={`p-1.5 rounded-md flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed disabled:text-text/20 ${
       active
-        ? "text-logo-primary hover:text-logo-primary"
-        : "text-ink-3 hover:text-logo-primary"
+        ? "text-accent-ink hover:text-accent-ink"
+        : "text-ink-3 hover:text-accent-ink"
     }`}
     title={title}
   >
@@ -105,6 +106,18 @@ function shownText(entry: HistoryEntry): string {
     : entry.transcription_text;
 }
 
+/** A dictation to show once the list has it (a search result). */
+let wanted: number | null = null;
+
+/** Opens Dictations at one dictation, highlighted. */
+export function openDictation(id: number) {
+  wanted = id;
+  window.dispatchEvent(
+    new CustomEvent("sokki-open-section", { detail: "history" }),
+  );
+  window.dispatchEvent(new CustomEvent("sokki-open-dictation"));
+}
+
 export const HistorySettings: React.FC = () => {
   const { t } = useTranslation();
   const osType = useOsType();
@@ -153,6 +166,33 @@ export const HistorySettings: React.FC = () => {
       loadingRef.current = false;
     }
   }, []);
+
+  // A search result asked for one dictation: scroll to it and mark it.
+  const [shown, setShown] = useState<number | null>(null);
+  const [asked, setAsked] = useState(0);
+  useEffect(() => {
+    const on = () => setAsked((n) => n + 1);
+    window.addEventListener("sokki-open-dictation", on);
+    return () => window.removeEventListener("sokki-open-dictation", on);
+  }, []);
+  useEffect(() => {
+    if (wanted === null || loading) return;
+    if (!entries.some((e) => e.id === wanted)) {
+      // Older than the loaded pages: load on until it shows up.
+      const last = entries[entries.length - 1];
+      if (hasMore && last) void loadPage(last.id);
+      else wanted = null;
+      return;
+    }
+    const id = wanted;
+    wanted = null;
+    setShown(id);
+    requestAnimationFrame(() =>
+      document
+        .querySelector(`[data-dictation="${id}"]`)
+        ?.scrollIntoView({ block: "center" }),
+    );
+  }, [entries, asked, loading, hasMore, loadPage]);
 
   // Initial load
   useEffect(() => {
@@ -274,6 +314,7 @@ export const HistorySettings: React.FC = () => {
               <HistoryEntryComponent
                 key={entry.id}
                 entry={entry}
+                highlighted={entry.id === shown}
                 job={jobs[entry.id]}
                 onReveal={() => void revealAudio(entry.file_name)}
                 onCopyText={() => copyToClipboard(shownText(entry))}
@@ -313,11 +354,14 @@ interface HistoryEntryProps {
   deleteAudio: (id: number) => Promise<void>;
   retryTranscription: (id: number) => Promise<void>;
   cancelTranscription: (id: number) => Promise<void>;
+  /** Opened from a search result. */
+  highlighted?: boolean;
 }
 
 const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   entry,
   job,
+  highlighted,
   onReveal,
   onCopyText,
   getAudioUrl,
@@ -397,7 +441,10 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   }
 
   return (
-    <div className="group px-4 py-2 pb-5 flex flex-col gap-3">
+    <div
+      data-dictation={entry.id}
+      className={`group px-4 py-2 pb-5 flex flex-col gap-3 transition-colors ${highlighted ? "bg-logo-primary/10" : ""}`}
+    >
       <div className="flex justify-between items-center gap-3">
         <div className="flex items-center gap-2 min-w-0">
           <p className="text-[13px] text-ink-3 shrink-0">{formattedDate}</p>
@@ -465,43 +512,51 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
       </div>
 
       <div className="flex flex-col items-start gap-1 pb-2">
-        <p
-          ref={textRef}
-          className={`text-[15px] leading-[24px] w-full ${
-            retrying
-              ? ""
-              : hasTranscription
-                ? "text-text select-text cursor-text whitespace-pre-wrap break-words"
-                : "text-ink-3"
-          }`}
-          style={
-            retrying
-              ? TRANSCRIBE_PULSE
-              : folded
-                ? {
-                    display: "-webkit-box",
-                    WebkitLineClamp: FOLDED_LINES,
-                    WebkitBoxOrient: "vertical",
-                    overflow: "hidden",
-                  }
-                : undefined
-          }
+        <FixWordLayer
+          dictationId={hasTranscription && !retrying ? entry.id : undefined}
+          className="w-full"
         >
-          {retrying && <TranscribePulseKeyframes />}
-          {retrying
-            ? progressText
-            : hasTranscription
-              ? text
-              : entry.source_name
-                ? // Cancelled, interrupted by a quit, or failed.
-                  t("settings.history.notTranscribed")
-                : t("settings.history.transcriptionFailed")}
-        </p>
+          <p
+            ref={textRef}
+            data-fix-part={
+              hasTranscription && !retrying ? "transcript" : undefined
+            }
+            className={`text-[15px] leading-[24px] w-full ${
+              retrying
+                ? ""
+                : hasTranscription
+                  ? "text-text select-text whitespace-pre-wrap break-words"
+                  : "text-ink-3"
+            }`}
+            style={
+              retrying
+                ? TRANSCRIBE_PULSE
+                : folded
+                  ? {
+                      display: "-webkit-box",
+                      WebkitLineClamp: FOLDED_LINES,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
+                    }
+                  : undefined
+            }
+          >
+            {retrying && <TranscribePulseKeyframes />}
+            {retrying
+              ? progressText
+              : hasTranscription
+                ? text
+                : entry.source_name
+                  ? // Cancelled, interrupted by a quit, or failed.
+                    t("settings.history.notTranscribed")
+                  : t("settings.history.transcriptionFailed")}
+          </p>
+        </FixWordLayer>
         {hasTranscription && !retrying && (expanded || overflows) && (
           <button
             type="button"
             onClick={() => setExpanded(!expanded)}
-            className="text-xs font-medium text-ink-3 hover:text-logo-primary cursor-pointer"
+            className="text-xs font-medium text-ink-3 hover:text-accent-ink cursor-pointer"
           >
             {expanded
               ? t("settings.history.showLess")

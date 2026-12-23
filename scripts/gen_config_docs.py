@@ -22,7 +22,7 @@ EXTRA = {
     "sound_theme": "`marimba`, `pop` or `custom`.",
     "start_hidden": "Start without showing the settings window.",
     "autostart_enabled": "Start at login (applied when changed in the app; after editing the file, restart once).",
-    "update_checks_enabled": "Sokki downloads a new release in the background, offers “Update now” in the footer, and installs it by itself after the first login of the day; never while recording or processing. Off: update by hand with install.sh.",
+    "update_checks_enabled": "Sokki downloads a new release in the background, offers “Update now” in the footer, and installs it by itself as soon as nothing is recording, processing or transcribing a file and its window has been left alone for 10 minutes; a task being handed off (and on Windows a running `sokki` command) holds it up to an hour; “Update now” installs at once, also during a file transcription, which it ends (Windows: the installer runs without a window and starts Sokki again). Off: update by hand (Mac: install.sh; Windows: the installer from sokki.org).",
     "show_whats_new_on_update": "Show release notes after an update.",
     "selected_model": "Speech model for dictation and meetings, by id (e.g. `parakeet-tdt-0.6b-v3`) or Hugging Face path; see the Models page.",
     "onboarding_completed": "First-run setup finished.",
@@ -102,7 +102,8 @@ HEADER = """# Configuration
 All settings of Sokki live in **one JSON file**:
 
 ```
-~/Library/Application Support/org.sokki.app/settings_store.json
+~/Library/Application Support/org.sokki.app/settings_store.json    (Mac)
+%APPDATA%\org.sokki.app\settings_store.json                        (Windows)
 ```
 
 Shape: `{"settings": { …keys below… }}`. Edit it with any tool — the app
@@ -111,6 +112,13 @@ running (shortcut changes, theme and meeting detection are re-applied; every
 other setting is read when it is next used). Invalid JSON is ignored until
 the file is valid again; a single invalid value falls back to its default
 without touching the other settings.
+
+## From the command line
+
+`sokki config KEY VALUE` changes one setting, checked against its type
+(`sokki config meetings.auto_start_show_after_s 90`); the app applies it
+within a second. `sokki config` lists every setting, `sokki config KEY`
+shows one. All commands: [CLI.md](CLI.md).
 
 ## For Claude
 
@@ -125,7 +133,8 @@ without touching the other settings.
 - Write the whole file atomically (temp file + `mv`) so the app never reads
   a half-written file.
 - Check the log after a change: `~/Library/Logs/org.sokki.app/sokki.log`
-  shows "Applied settings edited outside the app".
+  (Windows: `%LOCALAPPDATA%\org.sokki.app\logs\sokki.log`) shows
+  "Applied settings edited outside the app".
 - Keys and values must match the tables below; enum values are listed
   exactly as stored.
 - "Your data" choices, remembered voices and phone pairing are separate
@@ -139,6 +148,7 @@ Most useful keys:
 | Your name in transcripts | `meetings.user_name` |
 | Language model | `meetings.llm_provider` (`local`, `anthropic`, `openai`, `openrouter`), `meetings.llm_model` (local), `meetings.cloud_model` |
 | Keep audio | `meetings.keep_audio_days` |
+| Keep screen videos | `meetings.keep_video_days` (default `90`; `0` = forever) |
 | Meeting shortcut | `bindings.meeting.current_binding` (e.g. `"option+m"`) |
 | Dictation shortcut | `bindings.transcribe.current_binding` |
 | Speech model | `selected_model` |
@@ -154,8 +164,8 @@ These sit in the same folder but are not part of `settings_store.json`.
 | File | What | Editing |
 |---|---|---|
 | `voice-data/config.json` | "Your data": `improve` (Help improve Sokki), `buyers` (Ask me when there's a buyer) and `support` (Share all my recordings), each `true`/`false`. Read each time it is used, so an edit applies on the next use. | These three are the user's consent to share data: change them only when the user asks for exactly that. Leave every other field (`install_id`, counters, dates) alone. |
-| `voice-profiles.json` | Remembered voices: `profiles[].name` with `embeddings`. Read when a meeting is processed. | Removing a profile forgets that voice. Embeddings come only from the app. |
-| `phone_link.json` | This Mac's key, the pairing code and paired phones. | Don't edit; pair and remove phones in the app. |
+| `voice-profiles.json` | People: `profiles[].name`, their `emails` (calendar invitees get named by address), and only with the person's consent (`consent_at`) their voice `embeddings`, dropped a year after `last_heard`. Read when a meeting is processed and by the Sprecher page. | Adding or fixing `emails` by hand is fine. Removing a profile forgets that person. Embeddings come only from the app. |
+| `phone_link.json` | This computer's key, the pairing code and paired phones. | Don't edit; pair and remove phones in the app. |
 | `history.db` | Dictation history (SQLite). | Read only. |
 | `meetings/` | `index.json` (every meeting) and each meeting's audio. | Read only; delete meetings in the app. |
 """

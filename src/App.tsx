@@ -6,8 +6,13 @@ import {
   useRef,
   type ReactNode,
 } from "react";
+import { requestWorkflow } from "@/lib/openWorkflow";
+import { hasMeetings } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
 import { platform } from "@tauri-apps/plugin-os";
+import { listen } from "@tauri-apps/api/event";
+import { setPendingWord } from "@/lib/editWord";
+import { openSettingsPage } from "@/components/settings/sokki/settingsPages";
 import {
   checkAccessibilityPermission,
   checkMicrophonePermission,
@@ -36,23 +41,38 @@ import { deleteRetiredModel } from "@/lib/models/retired";
 import { NoticePanel } from "@/components/notices/NoticePanel";
 import { RecordBar } from "@/components/RecordBar";
 import { MessageDialog } from "@/components/MessageDialog";
+import { StarCard } from "@/components/StarCard";
+import { OptinCard } from "@/components/OptinCard";
+import { CrashCard } from "@/components/CrashCard";
+import { ScreenPermissionDialog } from "@/components/screen/ScreenPermissionDialog";
 import { watchMeetings } from "@/stores/meetingStore";
+import { useNotesSpace, watchNotesSpace } from "@/stores/notesSpaceStore";
+import { NotesSpace } from "@/components/notes-space/NotesSpace";
+import { openSearch } from "@/components/settings/search/SearchPage";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 
 /** Where the window reopens: the last view; the very first launch opens
- * Your data (Robin, 2026-11-21; macOS apps restore where you left off). */
+ * Meetings, or Search where there are none (Leiste A, Robin 2026-12-07;
+ * macOS apps restore where you left off). */
 const SECTION_KEY = "sokki.section";
 const RESTORABLE = new Set<string>(
-  Object.keys(SECTIONS_CONFIG).filter((k) => k !== "debug" && k !== "sound"),
+  // Diktate isn't in the sidebar, so the window never reopens there.
+  Object.keys(SECTIONS_CONFIG).filter(
+    (k) => k !== "debug" && k !== "sound" && k !== "history",
+  ),
 );
+function startSection(): SidebarSection {
+  return hasMeetings(platform()) ? "meetings" : "search";
+}
 function restoredSection(): SidebarSection {
   try {
     const saved = localStorage.getItem(SECTION_KEY);
     if (saved && RESTORABLE.has(saved)) return saved as SidebarSection;
   } catch {
-    // No storage: start at Your data.
+    // No storage: start at Meetings.
   }
-  return "voice";
+  // Also a window last left on the old "Deine Daten".
+  return startSection();
 }
 
 // flow is first-run onboarding; the rest are single screens for returning users.
@@ -103,7 +123,7 @@ function App() {
     try {
       localStorage.setItem(SECTION_KEY, currentSection);
     } catch {
-      // Not remembered; the next launch opens Your data.
+      // Not remembered; the next launch opens Meetings.
     }
   }, [currentSection]);
   const showHistory = useCallback(() => setCurrentSection("history"), []);
@@ -112,9 +132,44 @@ function App() {
     const open = (e: Event) =>
       setCurrentSection((e as CustomEvent<SidebarSection>).detail);
     window.addEventListener("sokki-open-section", open);
-    return () => window.removeEventListener("sokki-open-section", open);
+    // A fix's button from the overlay or a notice (src-tauri/src/fix.rs).
+    const off = listen<SidebarSection>("open-section", (e) =>
+      setCurrentSection(e.payload),
+    );
+    // A failed workflow's notice: Workflows, with its panel open.
+    const offWorkflow = listen<string>("open-workflow", (e) => {
+      requestWorkflow(e.payload);
+      setCurrentSection("workflows");
+    });
+    return () => {
+      window.removeEventListener("sokki-open-section", open);
+      void off.then((f) => f());
+      void offWorkflow.then((f) => f());
+    };
+  }, []);
+  // The dictionary pill's "Bearbeiten …": the Wörterbuch, with the word in
+  // its field.
+  useEffect(() => {
+    const off = listen<string>("vocabulary-edit", (e) => {
+      setPendingWord(e.payload);
+      openSettingsPage({ page: "vocabulary" });
+    });
+    return () => {
+      void off.then((f) => f());
+    };
   }, []);
   const { settings, updateSetting } = useSettings();
+  // A window restored onto a section that is switched off since (the
+  // Aufgaben page, `meetings.tasks_page`) opens at the start instead. Only
+  // at launch: a page opened on purpose (Workflows' review) stays.
+  const checkedRestore = useRef(false);
+  useEffect(() => {
+    if (checkedRestore.current || !settings) return;
+    checkedRestore.current = true;
+    if (SECTIONS_CONFIG[currentSection]?.enabled(settings) === false) {
+      setCurrentSection(startSection());
+    }
+  }, [settings, currentSection]);
   const direction = getLanguageDirection(i18n.language);
   const refreshAudioDevices = useSettingsStore(
     (state) => state.refreshAudioDevices,
@@ -137,9 +192,16 @@ function App() {
 
   // The recording state and the meeting list, shared by every view.
   useEffect(() => {
-    if (onboardingStep !== "done" || platform() !== "macos") return;
+    if (onboardingStep !== "done" || !hasMeetings(platform())) return;
     return watchMeetings();
   }, [onboardingStep]);
+
+  // Notes changed outside Sokki show at once in the notes space.
+  useEffect(() => {
+    if (onboardingStep !== "done") return;
+    return watchNotesSpace();
+  }, [onboardingStep]);
+  const notesOpen = useNotesSpace((s) => s.open);
 
   // Initialize RTL direction when language changes
   useEffect(() => {
@@ -169,6 +231,30 @@ function App() {
         event.shiftKey &&
         event.key.toLowerCase() === "d" &&
         (event.ctrlKey || event.metaKey);
+
+      // ⇧⌘N (Ctrl+Shift+N): into the notes space and back (Eingang A).
+      if (
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "n" &&
+        (event.metaKey || event.ctrlKey)
+      ) {
+        event.preventDefault();
+        useNotesSpace.getState().toggle();
+        return;
+      }
+
+      // ⌘K (Ctrl K): Search, from anywhere in the window.
+      if (
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "k" &&
+        (event.metaKey || event.ctrlKey)
+      ) {
+        event.preventDefault();
+        openSearch();
+        return;
+      }
 
       if (isDebugShortcut) {
         event.preventDefault();
@@ -227,7 +313,9 @@ function App() {
         );
         setMigrationModelId(retiredModelId);
 
-        if (currentPlatform === "macos") {
+        // Test mode: hidden window, no permissions needed (test_mic.rs).
+        const testMode = await commands.testMode().catch(() => false);
+        if (currentPlatform === "macos" && !testMode) {
           try {
             const granted = async () => {
               const [accessibility, microphone] = await Promise.all([
@@ -343,8 +431,11 @@ function App() {
   } else if (onboardingStep === "flow") {
     content = (
       <OnboardingFlow
-        onComplete={() => {
+        onComplete={(uses) => {
           firstStart.current = true;
+          // A new user's first meeting is one click away there: the
+          // sample call, or Start meeting (first-impression, 3.12.2026).
+          if (uses.meetings) setCurrentSection("meetings");
           setOnboardingStep("done");
         }}
       />
@@ -379,16 +470,35 @@ function App() {
         <ErrorBoundary context="What's New">
           <WhatsNewGate />
         </ErrorBoundary>
+        {/* The notes space takes the whole window: Sokki's sidebar, list
+            and recording bar slide away (Notizraum A). */}
+        {notesOpen && (
+          <div className="flex-1 flex overflow-hidden">
+            <ErrorBoundary context="Notes space">
+              <NotesSpace />
+            </ErrorBoundary>
+          </div>
+        )}
         {/* Main content area that takes remaining space */}
-        <div className="flex-1 flex overflow-hidden">
+        <div
+          className={`flex-1 flex overflow-hidden ${notesOpen ? "hidden" : ""}`}
+        >
           <Sidebar
             activeSection={currentSection}
             onSectionChange={setCurrentSection}
           />
-          {/* Content above the recording bar, which every view shares. */}
-          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-            {currentSection === "meetings" ? (
-              // Meetings is a split view: list and reader scroll apart.
+          {/* Content above the recording bar, which every view shares.
+              data-section: what a pill click checks it opened. */}
+          <div
+            className="flex-1 min-w-0 flex flex-col overflow-hidden"
+            data-section={currentSection}
+          >
+            {currentSection === "meetings" ||
+            currentSection === "coach" ||
+            currentSection === "workflows" ||
+            currentSection === "settings" ? (
+              // Meetings, Coach and Settings are split views: list
+              // and reader scroll apart.
               <div className="flex-1 min-h-0 flex flex-col">
                 <SecureInputWarning />
                 {renderSettingsContent(
@@ -417,11 +527,15 @@ function App() {
                 </div>
               </div>
             )}
-            {platform() === "macos" && <RecordBar />}
+            {hasMeetings(platform()) && <RecordBar />}
           </div>
         </div>
         <FileDropOverlay onDropped={showHistory} />
         <MessageDialog firstStart={firstStart.current} />
+        <StarCard firstStart={firstStart.current} />
+        <OptinCard firstStart={firstStart.current} />
+        <CrashCard firstStart={firstStart.current} />
+        {platform() === "macos" && <ScreenPermissionDialog />}
       </div>
     );
   }

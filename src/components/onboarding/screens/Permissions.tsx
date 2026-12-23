@@ -1,14 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { relaunch } from "@tauri-apps/plugin-process";
-import {
-  AlertTriangle,
-  Keyboard,
-  Mail,
-  Mic,
-  Monitor,
-  Volume2,
-} from "lucide-react";
+import { Keyboard, Mail, Mic, Monitor, Volume2 } from "lucide-react";
+import { commands } from "@/bindings";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
 import { TextLink } from "../../ui/TextLink";
@@ -127,9 +121,6 @@ interface PermissionsProps {
   onContinue: () => void;
   /** Gmail, offered with Meetings when this build can send through it. */
   gmail?: ReturnType<typeof useGmail>;
-  /** The Mac's region ("DE"): Germany gets the § 201 StGB notice when
-   * Gmail is left out. */
-  region?: string | null;
 }
 
 /** Number words for the title and hint, as in "Four permissions". */
@@ -137,8 +128,10 @@ const COUNT = ["one", "two", "three", "four"] as const;
 
 /**
  * The permissions the picks need, granted in order: the microphone, then on
- * macOS Accessibility (dictation), system sound and the screen (meetings).
- * The screen comes last: allowing it makes macOS reopen Sokki.
+ * macOS Accessibility (dictation) and system sound (meetings). Screen
+ * Recording follows as an optional row for meetings (Robin 8.12.2026: "Im
+ * Idealfall holen wir uns das go dafür beim Onboarding"); without it setup
+ * goes on, and Sokki doesn't ask at a launch later.
  */
 export const Permissions: React.FC<PermissionsProps> = ({
   permissions,
@@ -147,18 +140,17 @@ export const Permissions: React.FC<PermissionsProps> = ({
   onBack,
   onContinue,
   gmail,
-  region,
 }) => {
   const { t } = useTranslation();
   const { welcomeBack, preview, set } = useOnboardingStore();
-  // Continue without Gmail, in Germany: the notice first.
-  const [notice, setNotice] = useState(false);
   const isMac = permissions.platform === "macos";
-  type Row = "microphone" | "accessibility" | "systemSound" | "screen";
+  type Row = "microphone" | "accessibility" | "systemSound";
   const rows: Row[] = [
-    "microphone",
-    ...(isMac && uses.dictation ? (["accessibility"] as const) : []),
-    ...(isMac && uses.meetings ? (["systemSound", "screen"] as const) : []),
+    ...(uses.dictation || uses.meetings ? (["microphone"] as const) : []),
+    ...(isMac && (uses.dictation || uses.autocorrect)
+      ? (["accessibility"] as const)
+      : []),
+    ...(isMac && uses.meetings ? (["systemSound"] as const) : []),
   ];
   const allGranted = permissions.allGrantedFor(uses);
   const count = COUNT[rows.length - 1];
@@ -167,21 +159,22 @@ export const Permissions: React.FC<PermissionsProps> = ({
       ? "forBoth"
       : uses.meetings
         ? "forMeetings"
-        : "forDictation";
+        : uses.dictation
+          ? "forDictation"
+          : "forTypos";
   const next = rows.find((r) => permissions[r] !== "granted");
   const withGmail = !!gmail?.available && uses.meetings && isMac;
-  const compact = withGmail && rows.length >= 4;
+  // Optional, after the required rows. Allowing it makes macOS quit and
+  // reopen Sokki; setup comes back on this screen (onboardingStore).
+  const withScreen = isMac && uses.meetings;
+  const compact = rows.length + (withScreen ? 1 : 0) + (withGmail ? 1 : 0) >= 5;
+  // Shown once is offered: no launch asks again, whatever the answer.
+  useEffect(() => {
+    if (withScreen && !preview) void commands.screenPermissionOffered();
+  }, [withScreen, preview]);
   const go = () => {
     if (welcomeBack) set({ welcomeBack: false });
     onContinue();
-  };
-  // Recording someone without consent is a crime in Germany (§ 201 StGB);
-  // the notice says so, once, before going on without Gmail (Robin,
-  // 2026-11-24; wording: privacy-google's chat-hinweis-recht.md).
-  const proceed = () => {
-    if (withGmail && !gmail?.connected && region === "DE" && !notice)
-      return setNotice(true);
-    go();
   };
   // Asking for the microphone opens the OS settings on Windows, and on macOS
   // once it has asked: then the row says what to turn on there.
@@ -211,8 +204,7 @@ export const Permissions: React.FC<PermissionsProps> = ({
   const showRelaunch =
     isMac &&
     rows.includes("accessibility") &&
-    permissions.accessibility === "granted" &&
-    !(rows.includes("screen") && permissions.screen !== "granted");
+    permissions.accessibility === "granted";
   const relaunchLine = (
     <Trans
       i18nKey="onboarding.permissions.relaunch"
@@ -220,104 +212,41 @@ export const Permissions: React.FC<PermissionsProps> = ({
     />
   );
 
-  // Connected from the notice: on, as if Continue had been pressed.
-  const connected = !!gmail?.connected;
-  useEffect(() => {
-    if (notice && connected) go();
-    // go() is the same step each render.
-  }, [notice, connected]);
-
-  if (notice && gmail) {
-    return (
-      <OnboardingShell
-        progress={progress}
-        onBack={() => setNotice(false)}
-        primary={
-          <span className="flex items-center gap-[8px]">
-            <Button
-              variant="outline"
-              size="lg"
-              className="whitespace-nowrap"
-              onClick={go}
-            >
-              {t("onboarding.permissions.gmail.without")}
-            </Button>
-            <Button
-              variant="primary"
-              size="lg"
-              className="whitespace-nowrap"
-              disabled={gmail.busy}
-              onClick={() => void gmail.connect()}
-            >
-              {t("onboarding.permissions.gmail.connectGmail")}
-            </Button>
-          </span>
-        }
-      >
-        <ScreenMain
-          header={
-            <ScreenHeader title={t("onboarding.permissions.consent.title")} />
-          }
-        >
-          <div
-            role="alert"
-            className="mx-auto flex w-full max-w-[500px] flex-col gap-[10px] rounded-panel border border-line-strong px-[22px] py-[18px] text-start"
-          >
-            <span className="flex items-start gap-[10px] font-semibold text-text">
-              <AlertTriangle
-                size={18}
-                className="mt-[3px] shrink-0 text-warning"
-                aria-hidden="true"
-              />
-              {t("onboarding.permissions.consent.law")}
-            </span>
-            <p className="m-0 ps-[28px] text-ink-2">
-              {t("onboarding.permissions.consent.body")}
-            </p>
-            <p className="m-0 ps-[28px] text-label text-ink-3">
-              {t(
-                gmail.withReplies
-                  ? "onboarding.permissions.gmail.notice"
-                  : "onboarding.permissions.gmail.noticeSend",
-              )}
-            </p>
-            {(gmail.busy || gmail.error) && (
-              <p
-                className={`m-0 ps-[28px] text-small ${gmail.error ? "text-warning" : "text-ink-3"}`}
-              >
-                {gmail.error ?? t("onboarding.permissions.gmail.inBrowser")}
-              </p>
-            )}
-          </div>
-        </ScreenMain>
-      </OnboardingShell>
-    );
-  }
-
   return (
     <OnboardingShell
       progress={progress}
+      // In the top bar, beside the dashes: above the title it covered them
+      // once the rows filled the screen (30.11., German).
+      pill={
+        welcomeBack && (
+          <div className="flex min-w-0 animate-rise items-center gap-[8px] text-small font-semibold text-moss">
+            <DoneMark />
+            <span className="truncate">
+              {t("onboarding.permissions.welcomeBack")}
+            </span>
+          </div>
+        )
+      }
       onBack={onBack}
       hint={
+        // The relaunch line sits in the footer, which lays it out beside
+        // Continue; under the rows it ran into the button (30.11.).
         allGranted
-          ? compact && showRelaunch
+          ? showRelaunch
             ? relaunchLine
             : ""
           : t(
               rows.length === 1
-                ? "onboarding.permissions.hintMicrophone"
+                ? rows[0] === "microphone"
+                  ? "onboarding.permissions.hintMicrophone"
+                  : "onboarding.permissions.hintAccessibility"
                 : rows.length === 2
                   ? "onboarding.permissions.hintBoth"
                   : `onboarding.permissions.hint_${count}`,
             )
       }
       primary={
-        <Button
-          variant="primary"
-          size="lg"
-          disabled={!allGranted}
-          onClick={proceed}
-        >
+        <Button variant="primary" size="lg" disabled={!allGranted} onClick={go}>
           {t("onboarding.shell.continue")}
         </Button>
       }
@@ -325,14 +254,6 @@ export const Permissions: React.FC<PermissionsProps> = ({
       <ScreenMain
         header={
           <ScreenHeader
-            above={
-              welcomeBack && (
-                <div className="flex animate-rise items-center justify-center gap-[10px] text-small font-semibold text-moss">
-                  <DoneMark />
-                  {t("onboarding.permissions.welcomeBack")}
-                </div>
-              )
-            }
             title={t(`onboarding.permissions.title_${count}`)}
             sub={t(
               isMac
@@ -343,24 +264,26 @@ export const Permissions: React.FC<PermissionsProps> = ({
         }
       >
         <div className="flex w-full flex-col rounded-panel border border-line-strong px-[22px] py-[4px] text-start">
-          <PermissionRow
-            icon={<Mic size={20} aria-hidden="true" />}
-            title={t("onboarding.permissions.microphone.name")}
-            why={t("onboarding.permissions.microphone.why")}
-            status={permissions.microphone}
-            next={next === "microphone"}
-            action={t(
-              permissions.microphoneAsked && isMac
-                ? "onboarding.permissions.openSettings"
-                : "onboarding.permissions.allow",
-            )}
-            instruction={micInSettings ? turnOn : undefined}
-            onRequest={() => {
-              setMicInSettings(!isMac || permissions.microphoneAsked);
-              permissions.requestMicrophone();
-            }}
-            compact={compact}
-          />
+          {rows.includes("microphone") && (
+            <PermissionRow
+              icon={<Mic size={20} aria-hidden="true" />}
+              title={t("onboarding.permissions.microphone.name")}
+              why={t("onboarding.permissions.microphone.why")}
+              status={permissions.microphone}
+              next={next === "microphone"}
+              action={t(
+                permissions.microphoneAsked && isMac
+                  ? "onboarding.permissions.openSettings"
+                  : "onboarding.permissions.allow",
+              )}
+              instruction={micInSettings ? turnOn : undefined}
+              onRequest={() => {
+                setMicInSettings(!isMac || permissions.microphoneAsked);
+                permissions.requestMicrophone();
+              }}
+              compact={compact}
+            />
+          )}
           {rows.includes("accessibility") && (
             <PermissionRow
               icon={<Keyboard size={20} aria-hidden="true" />}
@@ -368,7 +291,9 @@ export const Permissions: React.FC<PermissionsProps> = ({
               why={
                 staleAccessibility
                   ? t("onboarding.permissions.accessibility.stale")
-                  : t("onboarding.permissions.accessibility.why")
+                  : uses.dictation
+                    ? t("onboarding.permissions.accessibility.why")
+                    : t("onboarding.permissions.accessibility.whyTypos")
               }
               status={permissions.accessibility}
               next={next === "accessibility"}
@@ -395,17 +320,18 @@ export const Permissions: React.FC<PermissionsProps> = ({
               compact={compact}
             />
           )}
-          {rows.includes("screen") && (
+          {withScreen && (
             <PermissionRow
               icon={<Monitor size={20} aria-hidden="true" />}
               title={t("onboarding.permissions.screen.name")}
+              tag={t("onboarding.permissions.optional")}
               why={t("onboarding.permissions.screen.why")}
               status={permissions.screen}
-              next={next === "screen"}
+              next={!next}
               action={t("onboarding.permissions.allow")}
-              instruction={turnOn}
-              onRequest={permissions.requestScreen}
+              instruction={t("onboarding.permissions.turnOnMac")}
               compact={compact}
+              onRequest={() => void permissions.requestScreen()}
             />
           )}
           {withGmail && gmail && (
@@ -422,11 +348,7 @@ export const Permissions: React.FC<PermissionsProps> = ({
               // page opens (card privacy-google).
               note={
                 !next && !gmail.connected
-                  ? t(
-                      gmail.withReplies
-                        ? "onboarding.permissions.gmail.notice"
-                        : "onboarding.permissions.gmail.noticeSend",
-                    )
+                  ? t("onboarding.permissions.gmail.noticeSend")
                   : undefined
               }
               next={!next}
@@ -437,18 +359,6 @@ export const Permissions: React.FC<PermissionsProps> = ({
             />
           )}
         </div>
-        {rows.includes("screen") && permissions.screen !== "granted" && (
-          <p className="mt-[18px] mb-0 text-small text-ink-3">
-            {t("onboarding.permissions.screen.reopen")}
-          </p>
-        )}
-        {!compact && (
-          <p
-            className={`mt-[18px] mb-0 text-small text-ink-3 ${showRelaunch ? "visible" : "invisible"}`}
-          >
-            {relaunchLine}
-          </p>
-        )}
       </ScreenMain>
     </OnboardingShell>
   );

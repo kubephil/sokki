@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { commands, type CommunityTotal, type VoiceDataStats } from "@/bindings";
 import { SettingsGroup } from "@/components/ui/SettingsGroup";
 import { DataChoices } from "./DataChoices";
-import { duration } from "./VoicePage";
+import { duration } from "./DataGroup";
 
 /** Where "Change" on Your data lands: the id of this group's wrapper. */
 export const SHARING_ANCHOR = "sokki-sharing";
@@ -29,7 +29,8 @@ export const SharingGroup: React.FC = () => {
 
   // Uploads run in the background; while sharing is on, "Shared so far"
   // follows them.
-  const sharing = stats?.support ?? false;
+  const sharing =
+    (stats?.support || stats?.texts || stats?.dictation_audio) ?? false;
   useEffect(() => {
     if (!sharing) return;
     const timer = window.setInterval(() => void load(), 5000);
@@ -37,9 +38,14 @@ export const SharingGroup: React.FC = () => {
   }, [sharing, load]);
 
   if (!stats) return null;
+  const typosShared =
+    stats.typos && stats.typos_sent > 0
+      ? t("sokki.voice.typosShared", { count: stats.typos_sent })
+      : null;
   // Shown while sharing, once anything was shared.
   const shared =
-    stats.support && stats.donated_clips > 0
+    (stats.support || stats.texts || stats.dictation_audio) &&
+    stats.donated_clips > 0
       ? t("sokki.voice.donated", {
           duration: duration(stats.donated_seconds),
         })
@@ -57,20 +63,24 @@ export const SharingGroup: React.FC = () => {
       <SettingsGroup title={t("sokki.settings.sharing")}>
         <DataChoices
           value={{
+            errors: stats.errors,
             improve: stats.improve,
             buyers: stats.buyers,
             support: stats.support,
+            texts: stats.texts,
+            dictation_audio: stats.dictation_audio,
+            typos: stats.typos,
           }}
-          onChange={(v) =>
-            void commands
-              .voiceDataSetChoices(v.improve, v.support, v.buyers)
-              .then(() => load())
-          }
+          onChange={(key, on) => {
+            // Shown at once; saved in the background.
+            setStats((s) => (s ? { ...s, [key]: on } : s));
+            void commands.voiceDataSetChoice(key, on).then(() => load());
+          }}
           variant="switch"
         />
-        {(shared || people) && (
+        {(shared || people || typosShared) && (
           <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-3">
-            {[people, shared].filter(Boolean).join(" ")}
+            {[people, shared, typosShared].filter(Boolean).join(" ")}
           </p>
         )}
       </SettingsGroup>

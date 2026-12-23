@@ -21,6 +21,7 @@ extern "C" {
     fn AXUIElementCopyAttributeValue(e: CFTypeRef, attr: CFStringRef, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(e: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
     fn AXUIElementPerformAction(e: CFTypeRef, action: CFStringRef) -> AXError;
+    fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementIsAttributeSettable(e: CFTypeRef, attr: CFStringRef, out: *mut u8) -> AXError;
     fn AXUIElementSetMessagingTimeout(e: CFTypeRef, seconds: f32) -> AXError;
     fn AXUIElementGetPid(e: CFTypeRef, pid: *mut i32) -> AXError;
@@ -51,6 +52,8 @@ extern "C" {
     fn CFStringGetLength(s: CFStringRef) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(s: CFStringRef, buf: *mut u8, size: CFIndex, encoding: u32) -> u8;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(url: CFTypeRef) -> CFStringRef;
 }
 
 /// Whether macOS grants this process Accessibility. Never prompts.
@@ -131,6 +134,14 @@ impl Element {
         e
     }
 
+    /// The application element of a process, each call waiting at most
+    /// `seconds` for the app to answer.
+    pub fn app_with_timeout(pid: i32, seconds: f32) -> Element {
+        let e = Element(unsafe { AXUIElementCreateApplication(pid) });
+        unsafe { AXUIElementSetMessagingTimeout(e.0, seconds) };
+        e
+    }
+
     /// The process of the app in front (the one that gets key presses).
     pub fn frontmost_pid() -> Option<i32> {
         let sys = Element(unsafe { AXUIElementCreateSystemWide() });
@@ -157,6 +168,20 @@ impl Element {
     /// A string attribute (AXRole, AXTitle, AXValue of a text, …).
     pub fn string(&self, attr: &str) -> Option<String> {
         self.copy(attr).ok().and_then(|v| to_string(v.0))
+    }
+
+    /// A URL attribute (`AXURL` of a web page), as text. Some apps give a
+    /// string instead of a URL object; both are read.
+    pub fn url(&self, attr: &str) -> Option<String> {
+        let v = self.copy(attr).ok()?;
+        unsafe {
+            if CFGetTypeID(v.0) == CFURLGetTypeID() {
+                // "Get": owned by the URL, not released here.
+                to_string(CFURLGetString(v.0))
+            } else {
+                to_string(v.0)
+            }
+        }
     }
 
     pub fn bool(&self, attr: &str) -> Option<bool> {
@@ -245,6 +270,23 @@ impl Element {
         let name = cf_string(attr);
         let v = unsafe { if value { kCFBooleanTrue } else { kCFBooleanFalse } };
         unsafe { AXUIElementSetAttributeValue(self.0, name.0, v) }
+    }
+
+    /// The actions the element offers ("AXPress", "AXShowMenu", …).
+    pub fn actions(&self) -> Vec<String> {
+        let mut out: CFTypeRef = ptr::null();
+        if unsafe { AXUIElementCopyActionNames(self.0, &mut out) } != AX_SUCCESS || out.is_null() {
+            return Vec::new();
+        }
+        let list = Cf(out);
+        unsafe {
+            if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+                return Vec::new();
+            }
+            (0..CFArrayGetCount(list.0))
+                .filter_map(|i| to_string(CFArrayGetValueAtIndex(list.0, i)))
+                .collect()
+        }
     }
 
     pub fn perform(&self, action: &str) -> bool {

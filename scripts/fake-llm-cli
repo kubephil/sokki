@@ -1,0 +1,343 @@
+#!/bin/sh
+# A stand-in for `claude`, `codex`, `opencode`, `agy` and `copilot` that answers like them without a model
+# or tokens, for Sokki's tests (crates/meeting-core/tests/cli_fake.rs,
+# crates/sokki-engine) and for trying the CLI provider in a test app.
+#
+# Link or copy it as `claude` or `codex`; the name picks the output format.
+# Mode: $FAKE_CLI_MODE, else the file `fake-cli-mode` in $CLAUDE_CONFIG_DIR (a
+# second Claude Code login), else the one next to it, else "ok". So two
+# config folders can be two subscriptions, one at its limit.
+#   ok          a made-up summary (JSON when a schema is asked for, else a title)
+#   logged_out  what the CLI says when nobody is signed in
+#   limit       what it says when the usage limit is reached: claude its
+#               stream-json `rate_limit_event` (rejected, resets in an hour)
+#               and "You've hit your session limit · resets …", codex
+#               "You’ve hit your usage limit. … try again at <h:mm PM>."
+#   limit_vague the limit without a reset time ("try again later")
+#   hang        never answers (tests the timeout)
+#   garbage     output that is not the CLI's format
+#   no_plan     copilot only: signed in to GitHub, but no Copilot plan
+#               ("Access denied by policy settings")
+#   plan_no_quota  copilot only: a plan named, no allowance listed (signed in)
+# The coach's prompt (sokki_engine::coach, "Kommunikationscoach") gets marks
+# instead (claude only): a real quote, the first words of turns [1] and [2],
+# and one made-up quote on turn [0] that the app must drop.
+# The word judge's prompt (src-tauri/src/word_judge_prompt.md) gets verdicts
+# (claude only): "morgne" and "Abstimmugn" are typos of "morgen" and
+# "Abstimmung", "Quorbitzel" is a new word, "Zelvanno" a new word spelled
+# differently (the app must not trust it), anything else unsure.
+# The context prompt for search by meaning (sokki_engine::window_context,
+# "You index meeting transcripts for search") gets "Testkontext <n>: <the
+# window's first words>" for every numbered window, from every CLI.
+# opencode: its system prompt is in the config Sokki writes to
+# $XDG_CONFIG_HOME/opencode/opencode.json; that config goes to the log too.
+# agy (Antigravity): reads one stream-json message on stdin and answers with
+# `init`/`result` events as its headless docs describe them
+# (https://antigravity.google/docs/cli/headless; not seen from a real run
+# yet). Signed out it prints a sign-in address and exits 0, as agy 1.5 does.
+# Every call's arguments go to $FAKE_CLI_LOG, else calls.log next to it,
+# with " @login=$CLAUDE_CONFIG_DIR" at the end when that is set.
+# `auth status` gives the address in $CLAUDE_CONFIG_DIR/fake-email, else
+# you@example.com.
+name=$(basename "$0")
+dir=$(cd "$(dirname "$0")" && pwd)
+mode=${FAKE_CLI_MODE:-$(cat "${CLAUDE_CONFIG_DIR:-/nonexistent}/fake-cli-mode" 2>/dev/null || cat "$dir/fake-cli-mode" 2>/dev/null || echo ok)}
+echo "$name $*${CLAUDE_CONFIG_DIR:+ @login=$CLAUDE_CONFIG_DIR}" >> "${FAKE_CLI_LOG:-$dir/calls.log}" 2>/dev/null
+config=""
+if [ "$name" = opencode ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+  config=$(cat "$XDG_CONFIG_HOME/opencode/opencode.json" 2>/dev/null)
+  echo "opencode config $config" >> "${FAKE_CLI_LOG:-$dir/calls.log}" 2>/dev/null
+fi
+
+# copilot's login check: its server mode (`--headless --stdio`, JSON-RPC
+# with Content-Length headers) answers auth.getStatus and account.getQuota.
+if [ "$name" = copilot ]; then
+  case "$*" in
+    *--headless*)
+      FAKE_MODE="$mode" exec python3 -I -c '
+import json, os, sys
+mode = os.environ["FAKE_MODE"]
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+while True:
+    n = None
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, _, v = line.decode().partition(":")
+        if k.lower() == "content-length":
+            n = int(v)
+    msg = json.loads(inp.read(n))
+    if msg.get("method") == "auth.getStatus":
+        res = {"isAuthenticated": False, "statusMessage": "Token expired", "login": "fake-user"} if mode == "logged_out" else {"isAuthenticated": True, "authType": "user", "host": "https://github.com", "login": "fake-user"}
+        if mode == "plan_no_quota":
+            res["copilotPlan"] = "business"
+    elif msg.get("method") == "account.getQuota":
+        res = {"quotaSnapshots": {} if mode in ("no_plan", "plan_no_quota") else {"chat": {"isUnlimitedEntitlement": False, "entitlementRequests": 50, "usedRequests": 1}}}
+    else:
+        res = {}
+    body = json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": res}).encode()
+    out.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    out.flush()
+' ;;
+  esac
+fi
+
+# Login checks spend no tokens and answer at once.
+case "$*" in
+  "auth status"*)
+    if [ "$mode" = logged_out ]; then echo '{"loggedIn": false, "authMethod": "none"}'; exit 1; fi
+    email=$(cat "${CLAUDE_CONFIG_DIR:-/nonexistent}/fake-email" 2>/dev/null || echo you@example.com)
+    echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\", \"subscriptionType\": \"max\"}"; exit 0 ;;
+  "login status"*)
+    if [ "$mode" = logged_out ]; then echo "Not logged in"; exit 1; fi
+    echo "Logged in using ChatGPT"; exit 0 ;;
+  "login --status"*)
+    if [ "$mode" = logged_out ]; then echo "Error: not signed in; run 'agy login' to sign in"; exit 1; fi
+    echo "Signed in"; exit 0 ;;
+  # Signing in (sokki_engine::cli_install::sign_in): prints a sign-in
+  # address like the real CLIs, "waits" a second for the browser, then is
+  # signed in (mode ok). With $FAKE_CLI_LOGIN=fail it gives up instead.
+  "login"|"auth login"*)
+    echo "Starting local login server on http://localhost:1455."
+    echo "If your browser did not open, navigate to this URL to authenticate:"
+    echo ""
+    echo "https://auth.example.invalid/oauth/authorize?code=fake-one-time-code"
+    sleep 1
+    if [ "${FAKE_CLI_LOGIN:-}" = fail ]; then echo "Login cancelled" >&2; exit 1; fi
+    echo ok > "$dir/fake-cli-mode"
+    echo "Successfully logged in"; exit 0 ;;
+esac
+
+prompt=$(cat)   # the prompt
+# On Windows Sokki hands claude its system prompt as a file
+# (--system-prompt-file); it counts as part of the arguments here.
+args="$*"
+prev=""
+for a in "$@"; do
+  [ "$prev" = --system-prompt-file ] && args="$args $(cat "$a" 2>/dev/null)"
+  prev=$a
+done
+schema=no
+case "$args" in *--json-schema*|*--output-schema*) schema=yes ;; esac
+summary='{"title":"Fake meeting about the test","tldr":"The team tested the fake CLI and keeps it.","summary":[{"text":"The team tested the fake CLI.","cites":[1]}],"decisions":[{"text":"Keep the fake CLI for tests.","cites":[1]}],"action_items":[{"owner":null,"text":"Write more tests.","cites":[1]}]}'
+
+case "$mode" in
+  hang) sleep 600; exit 0 ;;
+  garbage) echo "Segmentation fault (core dumped)" >&2; echo "not json"; exit 139 ;;
+esac
+
+# The context sentences, as JSON {"windows":[{"n","context"}]}.
+context_json() {
+  printf '%s' "$prompt" | python3 -I -c '
+import json, re, sys
+ws = re.findall(r"^\[(\d+)\]\n(.*)$", sys.stdin.read(), re.M)
+print(json.dumps({"windows": [{"n": int(n), "context": "Testkontext %s: %s" % (n, " ".join(t.split()[:4]))} for n, t in ws]}, ensure_ascii=False))
+'
+}
+case "$args $config $prompt" in
+  *"You index meeting transcripts for search"*) context=yes ;;
+  *) context=no ;;
+esac
+
+if [ "$name" = opencode ]; then
+  echo '{"type":"step_start","part":{"type":"step-start"}}'
+  case "$mode" in
+    logged_out|limit)
+      echo '{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: google/gemini-4-neon"}}'
+      exit 0 ;;
+  esac
+  if [ "$context" = yes ]; then text=$(context_json); else text="$summary"; fi
+  printf '%s' "$text" | python3 -I -c 'import json,sys; print(json.dumps({"type":"text","part":{"type":"text","text":"```json\n" + sys.stdin.read() + "\n```"}}))'
+  echo '{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}'
+  exit 0
+fi
+
+if [ "$name" = agy ]; then
+  if [ "$mode" = logged_out ]; then
+    echo "Authentication required. Please visit the URL to log in:"
+    echo "  https://accounts.example.invalid/o/oauth2/auth?code_challenge=fake"
+    echo ""
+    echo "Waiting for authentication (timeout 30s)..."
+    echo "Error: authentication timed out."
+    exit 0
+  fi
+  echo '{"type":"init","conversation_id":"fake-conversation-1"}'
+  if [ "$context" = yes ]; then text=$(context_json); else text="$summary"; fi
+  if [ "$schema" = yes ] || [ "$context" = yes ]; then
+    printf '%s' "$text" | python3 -I -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"type":"result","conversation_id":"fake-conversation-1","status":"SUCCESS","response":t,"structured_output":json.loads(t),"num_turns":1}))'
+  else
+    echo '{"type":"result","conversation_id":"fake-conversation-1","status":"SUCCESS","response":"Fake meeting about the test","num_turns":1}'
+  fi
+  exit 0
+fi
+
+if [ "$name" = copilot ]; then
+  # `--output-format json`: events, one per line; a model answer is an
+  # `assistant.message`, a failure a `session.error`, last a `result`.
+  case "$mode" in
+    logged_out)
+      echo "Error: No authentication information found." >&2
+      echo '{"type":"result","exitCode":1}'; exit 1 ;;
+    no_plan)
+      echo "Error: Access denied by policy settings (Request ID: FAKE)" >&2
+      echo '{"type":"result","exitCode":1}'; exit 1 ;;
+    limit|limit_vague)
+      echo '{"type":"session.error","data":{"errorType":"rate_limit","errorCode":"user_weekly_rate_limited","message":"You have hit your weekly rate limit. Please try again later."}}'
+      echo '{"type":"result","exitCode":1}'; exit 1 ;;
+  esac
+  echo '{"type":"session.start","data":{"selectedModel":"auto"}}'
+  if [ "$context" = yes ]; then text=$(context_json)
+  else
+    case "$prompt" in *"JSON schema"*) text="$summary" ;; *) text="Fake meeting about the test" ;; esac
+  fi
+  printf '%s' "$text" | python3 -I -c 'import json,sys; print(json.dumps({"type":"assistant.message","data":{"content":sys.stdin.read(),"model":"fake-copilot-1","toolRequests":[]}}))'
+  echo '{"type":"result","exitCode":0}'
+  exit 0
+fi
+
+if [ "$name" = codex ]; then
+  echo '{"type":"thread.started","thread_id":"00000000-fake"}'
+  echo '{"type":"turn.started"}'
+  case "$mode" in
+    logged_out)
+      echo '{"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"}'
+      echo '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"}}'
+      exit 1 ;;
+    limit)
+      at=$(date -v+2H "+%-I:%M %p" 2>/dev/null || date -d "+2 hours" "+%-I:%M %p")
+      echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at $at.\"}}"
+      exit 1 ;;
+    limit_vague)
+      echo '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again later."}}'
+      exit 1 ;;
+  esac
+  if [ "$context" = yes ]; then text=$(context_json | sed 's/"/\\"/g')
+  elif [ "$schema" = yes ]; then text=$(printf '%s' "$summary" | sed 's/"/\\"/g'); else text="Fake meeting about the test"; fi
+  echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"$text\"}}"
+  echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+  exit 0
+fi
+
+# claude
+# The coach's pages (sokki_engine::profile; its transcripts mark the
+# person's turns "ICH"): an HTML fragment with one real quote (the first
+# words of the first ICH turn), one made-up quote the app must mark, and
+# what a participant might slip in (a script, a handler, an outside image,
+# a javascript: link). Since 2 Dec 2026 the app keeps them and they run
+# only inside the page's sandboxed frame (src/lib/profileHtml.ts). Since
+# 6 Dec: "Diese Woche" (its numbers hold "week") or "Wer du bist" (they
+# hold "by_hour"), which numbers it got (data-saw), a "read more" link, a
+# link the app must refuse, and a Claude chip.
+case "$prompt" in
+  *"] ICH: "*)
+    if [ "$mode" = ok ]; then
+      printf '%s' "$prompt" | python3 -I -c '
+import json, re, sys
+text = sys.stdin.read()
+mid, at, quote = "", "00:00", ""
+for line in text.splitlines():
+    m = re.match(r"^=== (\S+) · ", line)
+    if m and not quote:
+        mid = m.group(1)
+    m = re.match(r"^\[([\d:]+)\] ICH: (.*)$", line)
+    if m and not quote:
+        at, quote = m.group(1), " ".join(m.group(2).split()[:4])
+week = "\"week\":" in text
+saw = " ".join(k for k in ("week", "usual", "talk_share", "by_hour", "lsm") if "\"" + k + "\"" in text)
+html = (
+    "<style>.card{background:var(--sk-card);border-radius:12px;padding:12px} .x{background:url(https://evil.example/p.png)}</style>"
+    "<h2 onclick=\"alert(1)\">Kurz gesagt</h2>"
+    + ("<h3>Diese Woche ausprobieren</h3>" if week else "<h3>Dein Job, geraten</h3>")
+    + f"<p data-saw=\"{saw}\">Zahlen</p>"
+    "<p><a data-link=\"https://de.wikipedia.org/wiki/Big_Five_(Psychologie)\">Mehr zu Big Five</a> "
+    "<a data-link=\"https://evil.example/leak\">Mehr woanders</a> "
+    "<a data-ask=\"claude\" data-q=\"Was hei&szlig;t Offenheit 8 von 10 f&uuml;r meine Arbeit?\">Frag Claude</a></p>"
+    f"<div class=\"card\"><p>Du gehst Dinge selbst an: <a data-cite=\"{mid}@{at}\">{quote}</a></p>"
+    f"<p>Und erfunden: <a data-cite=\"{mid}@00:01\">Das hat hier niemand gesagt</a></p></div>"
+    "<script>alert(2)</script><img src=\"https://evil.example/i.png\" onerror=\"alert(3)\">"
+    "<a href=\"javascript:alert(4)\">klick</a>"
+    "<svg viewBox=\"0 0 100 8\" width=\"100\" height=\"8\"><rect width=\"70\" height=\"8\" fill=\"var(--sk-accent)\"/></svg>"
+)
+answer = "Hier ist das Profil:\n```html\n" + html + "\n```"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": answer, "modelUsage": {"claude-fake-1": {}}}, ensure_ascii=False))
+'
+      exit 0
+    fi ;;
+esac
+case "$args" in
+  *"You clean up a dictated transcript"*)
+    # The dictation cleanup (sokki_engine::cleanup, Claude Code started
+    # ahead with --input-format stream-json): the transcript part of the
+    # message (after the context of cleaned text, if any), with "äh" taken
+    # out and "[cleaned]" in front.
+    if [ "$mode" = ok ]; then
+      printf '%s' "$prompt" | python3 -I -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    msg = json.loads(raw.splitlines()[0])["message"]["content"]
+except Exception:
+    msg = raw
+text = msg.split("of the transcript:", 1)[-1].strip()
+cleaned = "[cleaned] " + " ".join(w for w in text.split() if w.strip(",.") != "äh")
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": cleaned, "modelUsage": {"claude-fake-1": {}}}, ensure_ascii=False))
+'
+      exit 0
+    fi ;;
+  *"You check words in a person's own typing"*)
+    if [ "$mode" = ok ]; then
+      printf '%s' "$prompt" | python3 -I -c '
+import json, re, sys
+m = re.search(r"Words: (\[.*\])\s*$", sys.stdin.read(), re.S)
+words = json.loads(m.group(1)) if m else []
+known = {"morgne": ("typo", "morgen"), "Abstimmugn": ("typo", "Abstimmung"),
+         "Quorbitzel": ("new_word", "Quorbitzel"), "Zelvanno": ("new_word", "Zelvannoq")}
+out = {"words": [{"word": w, "verdict": known.get(w, ("unsure", w))[0], "correct": known.get(w, ("unsure", w))[1]} for w in words]}
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(out), "structured_output": out, "modelUsage": {"claude-fake-1": {}}}))
+'
+      exit 0
+    fi ;;
+  *Kommunikationscoach*)
+    if [ "$mode" = ok ]; then
+      printf '%s' "$prompt" | python3 -I -c '
+import json, re, sys
+turns = re.findall(r"^\[(\d+)\] [\d:]+ [^:]+: (.*)$", sys.stdin.read(), re.M)
+marks = []
+for code, (i, text) in zip(["good_question", "takes_task"], turns[1:3]):
+    marks.append({"i": int(i), "code": code, "quote": " ".join(text.split()[:4])})
+if turns:
+    marks.append({"i": int(turns[0][0]), "code": "criticism", "quote": "Das hat hier niemand gesagt"})
+answer = "Hier die Stellen:\n```json\n" + json.dumps({"marks": marks}, ensure_ascii=False) + "\n```"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": answer, "modelUsage": {"claude-fake-1": {}}}, ensure_ascii=False))
+'
+      exit 0
+    fi ;;
+esac
+case "$mode" in
+  logged_out)
+    echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","terminal_reason":"api_error"}'
+    exit 1 ;;
+  limit)
+    reset=$(( $(date +%s) + 3600 ))
+    echo '{"type":"system","subtype":"init","session_id":"00000000-fake"}'
+    echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":$reset,\"rateLimitType\":\"five_hour\"}}"
+    echo '{"type":"result","subtype":"success","is_error":true,"result":"You'"'"'ve hit your session limit · resets 6pm","api_error_status":429}'
+    exit 1 ;;
+  limit_vague)
+    echo '{"type":"result","subtype":"success","is_error":true,"result":"API Error: Rate limit reached","api_error_status":429}'
+    exit 1 ;;
+esac
+if [ "$context" = yes ]; then
+  out=$(context_json)
+  inner=$(printf '%s' "$out" | sed 's/"/\\"/g')
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$inner\",\"structured_output\":$out,\"modelUsage\":{\"claude-fake-1\":{}}}"
+elif [ "$schema" = yes ]; then
+  inner=$(printf '%s' "$summary" | sed 's/"/\\"/g')
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$inner\",\"structured_output\":$summary,\"modelUsage\":{\"claude-fake-1\":{}}}"
+else
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"Fake meeting about the test","modelUsage":{"claude-fake-1":{}}}'
+fi

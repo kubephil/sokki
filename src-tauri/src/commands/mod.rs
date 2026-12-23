@@ -1,11 +1,16 @@
+pub mod ai_programs;
 pub mod audio;
+pub mod coach;
 pub mod history;
 pub mod meeting;
 pub mod milestone;
 pub mod models;
+pub mod search;
+pub mod tasks;
 pub mod transcription;
 pub mod video;
 pub mod voice;
+pub mod workflows;
 
 use crate::settings::{
     get_settings, update_checks_forced_disabled, write_settings, AppSettings, LogLevel,
@@ -139,6 +144,16 @@ pub fn check_apple_intelligence_available() -> bool {
     }
 }
 
+/// Whether this app runs in test mode (`SOKKI_TEST_MIC`, test_mic.rs). Its
+/// window stays hidden and it needs no permissions, so the page skips the
+/// permissions screen and shows the app, which a test can then drive (the
+/// recording pill's click, `SOKKI_TEST_PILL_CLICK_AT_S`).
+#[specta::specta]
+#[tauri::command]
+pub fn test_mode() -> bool {
+    crate::test_mic::active()
+}
+
 /// Try to initialize Enigo (keyboard/mouse simulation).
 /// On macOS, this will return an error if accessibility permissions are not granted.
 #[specta::specta]
@@ -146,8 +161,9 @@ pub fn check_apple_intelligence_available() -> bool {
 pub fn initialize_enigo(app: AppHandle) -> Result<(), String> {
     use crate::input::EnigoState;
 
-    // Test mode pastes nothing, so it needs no Accessibility permission.
-    if crate::test_mic::active() {
+    // Test mode pastes nothing, so it needs no Accessibility permission
+    // (unless it pastes for real, SOKKI_TEST_REAL_PASTE).
+    if crate::test_mic::active() && !crate::test_mic::real_paste() {
         log::info!("Test mode: no input simulation");
         return Ok(());
     }

@@ -5,18 +5,17 @@ import { DictateView } from "./DictateView";
 import { KeyboardSetup } from "./KeyboardSetup";
 import { GetComputerCard } from "./GetComputerCard";
 import { JournalView, journalAvailable } from "./JournalView";
-import {
-  NO_MODEL,
-  type NoMac,
-  getNoMac,
-  setNoMac,
-  transcribeOnPhone,
-} from "./phoneTranscript";
 
 /** "https://sokki.org/p#sokki1:…" or "sokki1:…" → the ticket. */
 function ticketOf(text: string) {
   const t = text.trim();
   return t.includes("#") ? t.slice(t.indexOf("#") + 1) : t;
+}
+
+/** "sokki1:<mac key>:<code>" → its parts, or null. */
+function ticketParts(ticket: string) {
+  const m = ticket.match(/^sokki1:([^:]+):(.+)$/);
+  return m ? { mac: m[1], code: m[2] } : null;
 }
 
 interface Links {
@@ -46,6 +45,45 @@ const tile = () =>
       };
     }
   ).SokkiRecorder;
+/** "Note ready" while Sokki is closed (NoteCheck.kt): the page reports each
+ * recording the Mac has taken (`watch`) and each note it fetched itself
+ * (`seen`); Android asks the Mac about the rest every 15 minutes. */
+const notes = () =>
+  (
+    window as unknown as {
+      SokkiNotes?: {
+        watch(id: string): void;
+        seen(id: string): void;
+        askPermission(): void;
+        share(title: string, text: string): void;
+        copy?(text: string): void;
+      };
+    }
+  ).SokkiNotes;
+/** Ends a meeting sent while it recorded: sends what the Mac doesn't have
+ * yet (from the byte it reports), until it has all of `audio` and starts
+ * the note. Returns the Mac's meeting id. */
+async function finishLive(id: string, audio: Blob): Promise<string> {
+  for (let round = 0; round < 5; round++) {
+    const { have } = await link.liveEnd(id, audio.size);
+    if (have >= audio.size) return id;
+    await link.livePart(id, have, audio.slice(have));
+  }
+  throw new Error("The Mac didn't take the end of the recording.");
+}
+
+/** The note is on screen, so "Note ready" isn't needed (and is taken
+ * back). Not while the app is out of sight: Android also runs the page's
+ * checks when it wakes the app for NoteJob, and the notification must stay. */
+function seenIfShown(remoteId: string) {
+  if (document.visibilityState === "visible") notes()?.seen(remoteId);
+}
+/** While the app is open: the Mac's progress every few seconds, and an
+ * unsent recording tried again every minute. */
+const POLL_MS = 4000;
+/** While recording with a Mac: the new audio goes over this often. */
+const LIVE_EVERY_MS = 5000;
+const RESEND_MS = 60_000;
 import { Format, scan } from "@tauri-apps/plugin-barcode-scanner";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { inviteMailto } from "../../shared/invite";
@@ -60,7 +98,7 @@ import {
 
 type View =
   | { name: "list" }
-  | { name: "setup"; ticket?: string }
+  | { name: "setup"; link?: number }
   | { name: "detail"; id: string }
   | { name: "journal" };
 
@@ -99,22 +137,46 @@ const STAGE: Record<string, string> = {
   writing: "Saving note…",
 };
 
-function stateLine(r: Recording) {
+/** Without a Mac a recording waits on the phone: meetings are never
+ * transcribed on the phone, it costs too much battery (Robin, 26.11.2026;
+ * 30 minutes took 12.6 minutes and ~7 % battery on a Pixel 7,
+ * docs/research/android-phone-transcript-2026-11.md). */
+function stateLine(r: Recording, paired: boolean) {
   switch (r.state) {
     case "waiting":
-      if (r.error === NO_MODEL)
-        return "Waiting for the speech model (Dictate tab)";
+      if (!paired) return "Connect your Mac for a transcript";
       return r.error ? "Not sent: Mac not reachable" : "Not sent yet";
     case "uploading":
       return "Sending to the Mac…";
-    case "processing":
-      if (r.stage === "phone") return "Transcribing on this phone…";
-      return STAGE[r.stage ?? ""] ?? "Processing on the Mac…";
+    case "processing": {
+      const stage = STAGE[r.stage ?? ""] ?? "Processing on the Mac…";
+      return r.progress != null
+        ? `${stage} ${Math.round(r.progress * 100)} %`
+        : stage;
+    }
     case "done":
-      return r.onPhone ? "Transcript ready, on this phone" : "Ready";
+      return "Ready";
     case "failed":
       return r.error ?? "Failed";
   }
+}
+
+/** The Mac's summary (Markdown) as plain text for pasting and sharing,
+ * like NoteCheck.plain: "## Tasks" → "Tasks", "- [ ] x" → "☐ x",
+ * "- x" → "• x", no "**". */
+function plain(md: string) {
+  return md
+    .split("\n")
+    .map((raw) => {
+      const l = raw.trimEnd().split("**").join("");
+      if (l.startsWith("## ")) return l.slice(3);
+      if (l.startsWith("- [ ] ")) return `☐ ${l.slice(6)}`;
+      if (l.startsWith("- [x] ")) return `☑ ${l.slice(6)}`;
+      if (l.startsWith("- ")) return `• ${l.slice(2)}`;
+      return l;
+    })
+    .join("\n")
+    .trim();
 }
 
 /** "**bold**" → <strong>. */
@@ -174,13 +236,14 @@ export default function App() {
   };
   const [pairing, setPairing] = useState<link.Pairing | null>(null);
   const [pairingKnown, setPairingKnown] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [checkNote, setCheckNote] = useState<string | null>(null);
   useEffect(() => {
-    // A pairing link (sokki.org/p#… or sokki://pair#…) opens pairing with it.
+    // A pairing link (sokki.org/p#… or sokki://pair#…) opens the scan page.
+    // Its code is never used: a link can come from anyone, only a code
+    // scanned from the Mac's own screen pairs (security review 26.11.).
+    // `link`: the time it opened, so tapping it again shows the page again.
     const fromLink = () => {
       const t = links()?.takeTicket();
-      if (t) setView({ name: "setup", ticket: t });
+      if (t) setView({ name: "setup", link: Date.now() });
       return !!t;
     };
     (window as unknown as { __sokkiPairLink: unknown }).__sokkiPairLink = fromLink;
@@ -200,16 +263,9 @@ export default function App() {
         setMode("dictate");
     });
   }, []);
-  const [noMac, setNoMacState] = useState<NoMac>(getNoMac);
-  const chooseNoMac = (m: NoMac) => {
-    setNoMac(m);
-    setNoMacState(m);
-  };
   const pairingRef = useRef<link.Pairing | null>(null);
-  const noMacRef = useRef(noMac);
   useEffect(() => {
     pairingRef.current = pairing;
-    noMacRef.current = noMac;
   });
   const [list, setList] = useState<Recording[]>(loadList);
   const [recording, setRecording] = useState(false);
@@ -231,69 +287,67 @@ export default function App() {
     saveList(next);
   }, []);
 
+  const sending = useRef(new Set<string>());
   const send = useCallback(
     async (r: Recording): Promise<boolean> => {
-      const audio = await getAudio(r.localId);
-      if (!audio) {
-        update(r.localId, { state: "failed", error: "The audio is gone." });
-        return false;
-      }
-      update(r.localId, { state: "uploading", error: null });
+      if (sending.current.has(r.localId)) return false;
+      sending.current.add(r.localId);
       try {
-        const id = await link.upload(audio, new Date(r.startedAt));
-        update(r.localId, {
-          state: "processing",
-          remoteId: id,
-          stage: "waiting",
-        });
-        await deleteAudio(r.localId);
-        return true;
-      } catch (e) {
-        update(r.localId, { state: "waiting", error: String(e) });
-        return false;
+        const audio = await getAudio(r.localId);
+        if (!audio) {
+          update(r.localId, { state: "failed", error: "The audio is gone." });
+          return false;
+        }
+        update(r.localId, { state: "uploading", error: null });
+        try {
+          let id: string | null = null;
+          if (r.liveId) {
+            try {
+              id = await finishLive(r.liveId, audio);
+            } catch (e) {
+              // The link failed: wait and retry. The Mac refused (lost the
+              // meeting, or a cap): the recording goes whole.
+              if (link.linkFailed(e)) throw e;
+              update(r.localId, { liveId: null });
+            }
+          }
+          id ??= await link.upload(audio, new Date(r.startedAt));
+          update(r.localId, {
+            state: "processing",
+            remoteId: id,
+            stage: "waiting",
+          });
+          await deleteAudio(r.localId);
+          // "Note ready" also while Sokki is closed; Android asks once.
+          notes()?.watch(id);
+          notes()?.askPermission();
+          return true;
+        } catch (e) {
+          update(r.localId, { state: "waiting", error: String(e) });
+          return false;
+        }
+      } finally {
+        sending.current.delete(r.localId);
       }
     },
     [update],
   );
 
-  /** No Mac (option A): the transcript is made on the phone. */
-  const local = useCallback(
-    async (r: Recording) => {
-      const audio = await getAudio(r.localId);
-      if (!audio) {
-        update(r.localId, { state: "failed", error: "The audio is gone." });
-        return;
-      }
-      update(r.localId, { state: "processing", stage: "phone", error: null });
-      try {
-        const text = await transcribeOnPhone(audio);
-        update(r.localId, {
-          state: "done",
-          stage: null,
-          transcript: text,
-          onPhone: true,
-        });
-      } catch (e) {
-        const msg = (e as Error).message;
-        update(r.localId, {
-          state: "waiting",
-          stage: null,
-          error: msg === NO_MODEL ? NO_MODEL : msg,
-        });
-      }
-    },
-    [update],
-  );
-
-  /** A finished recording: keep it on the phone, then send it to the Mac,
-   * or without a Mac (option A) transcribe it here. */
+  /** A finished recording: keep it on the phone, then send it to the Mac
+   * (without a Mac it waits until one is connected). */
   const add = useCallback(
-    async (audio: Blob, startedAt: Date, durationS: number) => {
+    async (
+      audio: Blob,
+      startedAt: Date,
+      durationS: number,
+      liveId: string | null = null,
+    ) => {
       const r: Recording = {
         localId: `${Date.now()}`,
         startedAt: startedAt.toISOString(),
         durationS,
         remoteId: null,
+        liveId,
         state: "waiting",
         stage: null,
         error: null,
@@ -306,80 +360,81 @@ export default function App() {
       listRef.current = next;
       setList(next);
       saveList(next);
-      if (!pairingRef.current && noMacRef.current === "phone") void local(r);
-      else void send(r);
+      if (pairingRef.current) void send(r);
       return r.localId;
     },
-    [send, local],
+    [send],
   );
 
-  /** Only when the user asks (and once right after recording): send what
-   * is unsent, fetch what the Mac has finished. No retries in between. */
-  const checkAgain = useCallback(async () => {
-    setChecking(true);
-    setCheckNote(null);
-    let unreachable = 0;
-    let open = 0;
-    for (const r of listRef.current) {
-      if (r.state === "waiting" || r.state === "uploading") {
-        if (!pairingRef.current && noMacRef.current === "phone") {
-          await local(r);
-          continue;
-        }
-        if (!(await send(r))) unreachable++;
-      } else if (r.state === "processing" && r.remoteId) {
-        try {
-          const s = await link.status(r.remoteId);
-          if (s.status === "done")
-            update(r.localId, {
-              state: "done",
-              title: s.title,
-              summary: s.summary,
-              transcript: s.transcript,
-              stage: null,
-            });
-          else if (s.status === "failed")
-            update(r.localId, { state: "failed", error: s.error });
-          else {
-            update(r.localId, { stage: s.stage });
-            open++;
+  /** Fetches the Mac's progress and finished notes, and with `resend`
+   * sends what is unsent. Runs by itself while the app is open (no "Check
+   * again"): every few seconds while the Mac works, every minute while a
+   * recording waits, and whenever the app comes to the front. */
+  const busy = useRef(false);
+  const refresh = useCallback(
+    async (resend: boolean) => {
+      if (busy.current || !pairingRef.current) return;
+      busy.current = true;
+      try {
+        for (const r of listRef.current) {
+          if (r.state === "waiting" || r.state === "uploading") {
+            if (resend) await send(r);
+          } else if (r.state === "processing" && r.remoteId) {
+            try {
+              const s = await link.status(r.remoteId);
+              if (s.status === "done") {
+                update(r.localId, {
+                  state: "done",
+                  title: s.title,
+                  summary: s.summary,
+                  transcript: s.transcript,
+                  stage: null,
+                  progress: null,
+                });
+                seenIfShown(r.remoteId);
+              } else if (s.status === "failed") {
+                update(r.localId, { state: "failed", error: s.error });
+                seenIfShown(r.remoteId);
+              } else {
+                update(r.localId, { stage: s.stage, progress: s.progress });
+              }
+            } catch {
+              /* The Mac isn't reachable right now: the next round asks again. */
+            }
           }
-        } catch {
-          unreachable++;
         }
+      } finally {
+        busy.current = false;
       }
-    }
-    setChecking(false);
-    setCheckNote(
-      unreachable
-        ? "Can't reach the Mac right now. Is it on and is Sokki running?"
-        : open
-          ? "The Mac is still working on it. Check again in a minute."
-          : null,
-    );
-  }, [send, update, local]);
-
-  // Recordings waiting for the speech model: start once it's there (back
-  // from the Dictate tab, or back in the app).
-  useEffect(() => {
-    const retry = () => {
-      if (document.visibilityState !== "visible") return;
-      for (const r of listRef.current)
-        if (r.state === "waiting" && r.error === NO_MODEL) void local(r);
-    };
-    retry();
-    document.addEventListener("visibilitychange", retry);
-    return () => document.removeEventListener("visibilitychange", retry);
-  }, [mode, local]);
-
-  /** A phone transcript to the Mac, for speakers and a summary. */
-  const toMac = useCallback(
-    async (r: Recording) => {
-      update(r.localId, { state: "waiting", onPhone: false });
-      await send({ ...r, state: "waiting" });
     },
     [send, update],
   );
+  const working = list.some((r) => r.state === "processing");
+  const unsent = list.some((r) => r.state === "waiting");
+  useEffect(() => {
+    if (!pairing) return;
+    void refresh(true);
+    const onShow = () => {
+      if (document.visibilityState !== "visible") return;
+      // Notes fetched while the app was out of sight: now they're seen.
+      for (const r of listRef.current)
+        if (r.remoteId && (r.state === "done" || r.state === "failed"))
+          notes()?.seen(r.remoteId);
+      void refresh(true);
+    };
+    document.addEventListener("visibilitychange", onShow);
+    return () => document.removeEventListener("visibilitychange", onShow);
+  }, [pairing, refresh]);
+  useEffect(() => {
+    if (!pairing || !working) return;
+    const t = setInterval(() => void refresh(false), POLL_MS);
+    return () => clearInterval(t);
+  }, [pairing, working, refresh]);
+  useEffect(() => {
+    if (!pairing || !unsent) return;
+    const t = setInterval(() => void refresh(true), RESEND_MS);
+    return () => clearInterval(t);
+  }, [pairing, unsent, refresh]);
 
   // For automated tests: add a recording without the microphone.
   useEffect(() => {
@@ -389,10 +444,28 @@ export default function App() {
         return add(new Blob([bytes], { type }), new Date(), durationS);
       },
       list: () => listRef.current,
-      checkAgain,
+      // Records a file as if it were the microphone, in real time, and
+      // stops at its end: the whole recording path, live sending included.
+      recordFile: async (b64: string) => {
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const ctx = new AudioContext();
+        const buffer = await ctx.decodeAudioData(bytes.buffer);
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        const dest = ctx.createMediaStreamDestination();
+        src.connect(dest);
+        src.onended = () => {
+          controls.current.stop();
+          void ctx.close();
+        };
+        await controls.current.start(dest.stream);
+        src.start();
+        return buffer.duration;
+      },
+      checkAgain: () => refresh(true),
       pair: (ticket: string) => link.pair(ticket).then((p) => (setPairing(p), p)),
     };
-  }, [add, checkAgain]);
+  }, [add, refresh]);
 
   useEffect(() => {
     if (!recording) return;
@@ -413,27 +486,96 @@ export default function App() {
     };
   }, [recording]);
 
-  const start = async () => {
+  /** The meeting being sent to the paired Mac while it records: the Mac
+   * transcribes it live, so the note is ready soon after the stop. `sent`:
+   * the bytes the Mac has. `off`: sent whole after the stop instead (no
+   * Mac, an older Mac, or it lost the meeting). */
+  const live = useRef<{
+    id: string | null;
+    started: Date;
+    off: boolean;
+    busy: boolean;
+    sent: number;
+    chunks: Blob[];
+    mime: string;
+  } | null>(null);
+  const pumpLive = useCallback(async () => {
+    const l = live.current;
+    if (!l || l.off || l.busy) return;
+    l.busy = true;
+    try {
+      if (!l.id) {
+        // Started at the first round, and again while the link fails.
+        l.id = await link.liveStart(l.started, l.mime);
+        return;
+      }
+      const all = new Blob(l.chunks, { type: l.mime });
+      if (all.size > l.sent)
+        l.sent = await link.livePart(l.id, l.sent, all.slice(l.sent));
+    } catch (e) {
+      // The link failed: next round again (from what the Mac has). The Mac
+      // refused (an older Mac) or lost the meeting: sent whole after the stop.
+      if (!link.linkFailed(e)) l.off = true;
+    } finally {
+      l.busy = false;
+    }
+  }, []);
+  useEffect(() => {
+    if (!recording) return;
+    const t = setInterval(() => void pumpLive(), LIVE_EVERY_MS);
+    return () => clearInterval(t);
+  }, [recording, pumpLive]);
+
+  /** `from`: a stream instead of the microphone (tests: a file played in
+   * real time, `__verbatim.recordFile`). */
+  const start = async (from?: MediaStream) => {
     if (recorder.current || starting.current) return;
     starting.current = true;
     setMicError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream =
+        from ?? (await navigator.mediaDevices.getUserMedia({ audio: true }));
       const type = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : "";
-      const rec = new MediaRecorder(stream, type ? { mimeType: type } : {});
+      // 32 kbit/s Opus: plenty for speech (the transcript measurement used
+      // it), and a quarter of the browser's default, so the audio keeps up
+      // with the link while it's sent live (the emulator's relay managed
+      // ~5 KB/s; 128 kbit/s needs 16).
+      const rec = new MediaRecorder(stream, {
+        ...(type ? { mimeType: type } : {}),
+        audioBitsPerSecond: 32_000,
+      });
       const chunks: Blob[] = [];
       rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
       rec.onstop = () => {
         stream.getTracks().forEach((tr) => tr.stop());
         const at = started.current ?? new Date();
         const dur = (Date.now() - at.getTime()) / 1000;
-        void add(new Blob(chunks, { type: rec.mimeType }), at, dur);
+        const l = live.current;
+        live.current = null;
+        void add(
+          new Blob(chunks, { type: rec.mimeType }),
+          at,
+          dur,
+          l && l.id && !l.off ? l.id : null,
+        );
       };
       started.current = new Date();
       setElapsed(0);
       rec.start(1000);
+      if (pairingRef.current) {
+        live.current = {
+          id: null,
+          started: started.current,
+          off: false,
+          busy: false,
+          sent: 0,
+          chunks,
+          mime: rec.mimeType,
+        };
+        void pumpLive();
+      }
       recorder.current = rec;
       setRecording(true);
     } catch (e) {
@@ -481,11 +623,13 @@ export default function App() {
   if (view.name === "setup") {
     return (
       <Setup
-        key={view.ticket ?? "setup"}
+        key={view.link ? `link@${view.link}` : "setup"}
         initial={pairing}
-        fromLink={view.ticket}
+        fromLink={!!view.link}
         onDone={(p) => {
           setPairing(p);
+          // Recordings made before the Mac was connected go to it now.
+          pairingRef.current = p;
           setView({ name: "list" });
         }}
         onUnpair={async () => {
@@ -514,10 +658,8 @@ export default function App() {
     return (
       <Detail
         r={r}
-        checking={checking}
-        onCheck={() => void checkAgain()}
         paired={!!pairing}
-        onToMac={() => void toMac(r)}
+        onConnect={() => setView({ name: "setup" })}
         onBack={() => setView({ name: "list" })}
         onDelete={async () => {
           await deleteAudio(r.localId);
@@ -556,7 +698,7 @@ export default function App() {
 
       <GetComputerCard
         paired={!!pairing}
-        finishedRecording={list.some((r) => r.state === "done")}
+        recorded={list.length > 0}
       />
 
       {mode === "dictate" ? (
@@ -571,93 +713,44 @@ export default function App() {
         </>
       ) : (
         <>
-          {!pairing && noMac === "mac" && !recording ? (
-            <section className="kb">
-              <p className="kb-title">Meetings need Sokki on a Mac</p>
-              <p className="muted small">
-                Your Mac writes the notes: who said what, and a summary. The
-                phone records and sends.
+          <section className="recorder">
+            <button
+              className={`rec ${recording ? "on" : ""}`}
+              onClick={recording ? stop : () => void start()}
+              aria-label={recording ? "Stop recording" : "Start recording"}
+            >
+              <span className="rec-inner" />
+            </button>
+            <p className="rec-label">
+              {recording ? clock(elapsed) : "Tap to record a meeting"}
+            </p>
+            {recording && silenced && (
+              <p className="error">
+                Android mutes the microphone during calls: this part stays
+                silent
               </p>
-              <button
-                className="primary"
-                onClick={() => setView({ name: "setup" })}
-              >
-                Connect a Mac
-              </button>
-              <button
-                className="secondary"
-                onClick={() => void openUrl(inviteMailto("android"))}
-              >
-                Email me the setup
-              </button>
-              {journalAvailable() && (
+            )}
+            {micError && <p className="error">{micError}</p>}
+            <p className="hint">Tell everyone you are recording.</p>
+            {pairingKnown && !pairing && (
+              <p className="hint">
+                The transcript comes from Sokki on your Mac.{" "}
                 <button
-                  className="link dev-link"
-                  onClick={() => chooseNoMac("phone")}
+                  className="link inline"
+                  onClick={() => setView({ name: "setup" })}
                 >
-                  Test: transcribe on the phone instead (option A)
+                  Connect your Mac
                 </button>
-              )}
-            </section>
-          ) : (
-            <section className="recorder">
-              <button
-                className={`rec ${recording ? "on" : ""}`}
-                onClick={recording ? stop : start}
-                aria-label={recording ? "Stop recording" : "Start recording"}
-              >
-                <span className="rec-inner" />
-              </button>
-              <p className="rec-label">
-                {recording ? clock(elapsed) : "Tap to record a meeting"}
               </p>
-              {recording && silenced && (
-                <p className="error">
-                  Android mutes the microphone during calls: this part stays
-                  silent
-                </p>
-              )}
-              {micError && <p className="error">{micError}</p>}
-              <p className="hint">Tell everyone you are recording.</p>
-              {!pairing && (
-                <p className="hint">
-                  On this phone: a transcript. A Mac adds speakers and a
-                  summary.
-                </p>
-              )}
-              {!pairing && journalAvailable() && (
-                <button
-                  className="link dev-link"
-                  onClick={() => chooseNoMac("mac")}
-                >
-                  Test: meetings need a Mac instead (option B)
-                </button>
-              )}
-            </section>
-          )}
-
-          {list.some(
-            (r) =>
-              (r.state === "waiting" && r.error !== NO_MODEL) ||
-              (r.state === "processing" && r.stage !== "phone"),
-          ) && (
-            <div className="check">
-              <button
-                className="secondary"
-                disabled={checking}
-                onClick={() => void checkAgain()}
-              >
-                {checking ? "Checking…" : "Check again"}
-              </button>
-              {checkNote && <p className="muted small">{checkNote}</p>}
-            </div>
-          )}
+            )}
+          </section>
 
           <section className="list">
             {list.length === 0 && (
               <p className="empty">
-                Your recordings appear here. The Mac turns each one into a note
-                with a summary.
+                {pairing
+                  ? "Your recordings appear here. The Mac turns each one into a note with a summary."
+                  : "Your recordings appear here. Connect Sokki on your Mac for a transcript, with speakers and a summary."}
               </p>
             )}
             {list.map((r) => (
@@ -670,8 +763,18 @@ export default function App() {
                   {r.title ?? when(r.startedAt)}
                 </span>
                 <span className={`item-state s-${r.state}`}>
-                  {clock(r.durationS)} · {stateLine(r)}
+                  {clock(r.durationS)} · {stateLine(r, !!pairing)}
                 </span>
+                {r.state === "processing" && r.progress != null && (
+                  <span className="bar" aria-hidden="true">
+                    <i style={{ width: `${Math.round(r.progress * 100)}%` }} />
+                  </span>
+                )}
+                {r.state === "processing" && (
+                  <span className="item-state">
+                    We'll let you know when it's ready.
+                  </span>
+                )}
               </button>
             ))}
           </section>
@@ -719,25 +822,24 @@ function Setup({
   onCancel,
 }: {
   initial: link.Pairing | null;
-  fromLink?: string;
+  fromLink?: boolean;
   onDone: (p: link.Pairing) => void;
   onUnpair: () => Promise<void>;
   onCancel?: () => void;
 }) {
-  const [ticket, setTicket] = useState(fromLink ?? "");
   const [state, setState] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const connect = async (raw: string) => {
-    const t = ticketOf(raw);
-    if (!t.startsWith("sokki1:")) {
-      setState("Scan the code shown on the Mac, or paste it here.");
-      return;
-    }
+  // A scanned code that would replace the paired Mac, waiting for "Replace".
+  const [replacing, setReplacing] = useState<string | null>(null);
+
+  const connect = async (t: string) => {
     setBusy(true);
     setState("Connecting to your Mac…");
     try {
-      const p = await link.pair(t);
+      // Replacing another Mac was asked about first (`replacing`).
+      const p = await link.pair(t, true);
       setState(`Connected to ${p.name}.`);
+      setReplacing(null);
       onDone(p);
     } catch (e) {
       setState(String(e));
@@ -745,34 +847,94 @@ function Setup({
       setBusy(false);
     }
   };
-  // Opened from a pairing link: connect right away.
-  useEffect(() => {
-    if (fromLink) void connect(fromLink);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
+  // Only a code scanned from the Mac's screen pairs: whoever scans it
+  // stands in front of that Mac. Links and pasted codes never pair
+  // (security review 26.11., Robin picked "scan only" on 1.12.).
+  const scanned = (content: string) => {
+    const t = ticketOf(content);
+    const parts = ticketParts(t);
+    if (!parts) {
+      setState("That isn't a Sokki code. Scan the code shown on the Mac.");
+      return;
+    }
+    setState(null);
+    if (initial && initial.mac !== parts.mac) setReplacing(t);
+    else void connect(t);
+  };
   const scanCode = async () => {
     setState(null);
     try {
       const r = await scan({ formats: [Format.QRCode] });
-      setTicket(r.content);
-      await connect(r.content);
+      scanned(r.content);
     } catch (e) {
-      setState(`Scanning didn't work: ${String(e)}. Paste the code instead.`);
+      setState(`Scanning didn't work: ${String(e)}`);
     }
   };
+  // For automated tests: what the camera would read (the emulator has none).
+  useEffect(() => {
+    (window as unknown as { __sokkiScanned: unknown }).__sokkiScanned = scanned;
+  });
+
+  if (replacing && initial) {
+    const keep = () => {
+      setReplacing(null);
+      setState(null);
+    };
+    return (
+      <main className="page" data-testid="pair-replace">
+        <header className="top">
+          <Logo />
+          <button className="link" onClick={keep} disabled={busy}>
+            Cancel
+          </button>
+        </header>
+        <h1>Replace {initial.name}?</h1>
+        <p className="muted">
+          You scanned the code of another Mac. New recordings and dictation
+          will go there.
+        </p>
+        <p className="pair-warn">
+          {initial.name} stops getting recordings from this phone.
+        </p>
+        <div className="grow" />
+        <button
+          className="primary"
+          data-testid="pair-replace-yes"
+          onClick={() => void connect(replacing)}
+          disabled={busy}
+        >
+          {busy ? "Connecting…" : "Replace"}
+        </button>
+        <button
+          className="secondary"
+          data-testid="pair-replace-keep"
+          onClick={keep}
+          disabled={busy}
+        >
+          Keep {initial.name}
+        </button>
+        {state && <p className="muted">{state}</p>}
+      </main>
+    );
+  }
   return (
-    <main className="page">
+    <main className="page" data-testid={fromLink ? "pair-from-link" : "pair-setup"}>
       <header className="top">
         <Logo />
         {onCancel && (
           <button className="link" onClick={onCancel}>
-            {initial ? "Done" : "Skip"}
+            {fromLink ? "Cancel" : initial ? "Done" : "Skip"}
           </button>
         )}
       </header>
-      <h1>Connect to your Mac</h1>
-      {initial && (
+      <h1>{fromLink ? "Scan the code on your Mac" : "Connect to your Mac"}</h1>
+      {fromLink && (
+        <p className="muted">
+          For your safety, Sokki connects only to a code you scan from your own
+          Mac's screen, not from a link.
+        </p>
+      )}
+      {initial && !fromLink && (
         <p className="muted">
           Paired with {initial.name}.{" "}
           <button className="link danger" onClick={() => void onUnpair()}>
@@ -786,25 +948,7 @@ function Setup({
         the Mac just has to be on when you send.
       </p>
       <button className="primary" onClick={() => void scanCode()} disabled={busy}>
-        Scan the code
-      </button>
-      <label className="field">
-        <span>Or paste the code</span>
-        <input
-          id="ticket"
-          autoCapitalize="off"
-          autoCorrect="off"
-          value={ticket}
-          onChange={(e) => setTicket(e.target.value)}
-          placeholder="sokki.org/p#… or sokki1:…"
-        />
-      </label>
-      <button
-        className="secondary"
-        onClick={() => void connect(ticket)}
-        disabled={busy || !ticket.trim()}
-      >
-        {busy ? "Connecting…" : "Connect"}
+        {fromLink ? "Open camera" : "Scan the code"}
       </button>
       {state && <p className="muted">{state}</p>}
       <p className="muted small">
@@ -822,32 +966,44 @@ function Setup({
 
 function Detail({
   r,
-  checking,
-  onCheck,
   paired,
-  onToMac,
+  onConnect,
   onBack,
   onDelete,
 }: {
   r: Recording;
-  checking: boolean;
-  onCheck: () => void;
   paired: boolean;
-  onToMac: () => void;
+  onConnect: () => void;
   onBack: () => void;
   onDelete: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"summary" | "transcript" | null>(null);
   const [showTranscript, setShowTranscript] = useState(false);
-  const copy = async () => {
+  const title = r.title ?? when(r.startedAt);
+  const summary = plain(r.summary ?? "");
+  const copy = async (what: "summary" | "transcript") => {
+    const text =
+      what === "summary" ? `${title}\n\n${summary}` : (r.transcript ?? "");
     try {
-      await navigator.clipboard.writeText(r.transcript ?? "");
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      // The WebView's own clipboard is refused (no secure context), so
+      // Android's clipboard through the bridge.
+      const bridge = notes();
+      if (bridge?.copy) bridge.copy(text);
+      else await navigator.clipboard.writeText(text);
+      setCopied(what);
+      setTimeout(() => setCopied(null), 1500);
     } catch {
       setShowTranscript(true);
     }
   };
+  // The whole note: title, summary, then the transcript.
+  const share = () =>
+    notes()?.share(
+      title,
+      [title, summary, r.transcript ? `Transcript\n${r.transcript}` : ""]
+        .filter(Boolean)
+        .join("\n\n"),
+    );
   return (
     <main className="page">
       <header className="top">
@@ -858,28 +1014,30 @@ function Detail({
           Remove
         </button>
       </header>
-      <h1>{r.title ?? when(r.startedAt)}</h1>
+      <h1>{title}</h1>
       <p className="muted">
-        {when(r.startedAt)} · {clock(r.durationS)} · {stateLine(r)}
+        {when(r.startedAt)} · {clock(r.durationS)} · {stateLine(r, paired)}
       </p>
       {r.state === "done" ? (
         <>
-          <button className="primary" onClick={() => void copy()}>
-            {copied ? "Copied" : "Copy transcript"}
-          </button>
+          {notes() && (
+            <button className="primary" onClick={share}>
+              Share
+            </button>
+          )}
+          <div className="row">
+            <button className="secondary" onClick={() => void copy("summary")}>
+              {copied === "summary" ? "Copied" : "Copy summary"}
+            </button>
+            <button
+              className="secondary"
+              onClick={() => void copy("transcript")}
+            >
+              {copied === "transcript" ? "Copied" : "Copy transcript"}
+            </button>
+          </div>
           {r.summary ? (
             <Summary md={r.summary} />
-          ) : r.onPhone ? (
-            <>
-              <p className="muted">
-                Speakers and a summary come from Sokki on a Mac.
-              </p>
-              {paired && (
-                <button className="secondary" onClick={onToMac}>
-                  Send to the Mac
-                </button>
-              )}
-            </>
           ) : (
             <p className="muted">No summary.</p>
           )}
@@ -891,20 +1049,20 @@ function Detail({
       ) : (
         <>
           <p className="muted">
-            {r.error === NO_MODEL
-              ? "The transcript is made on this phone once the speech model is downloaded (Dictate tab). Then tap Check again."
-              : r.stage === "phone"
-                ? "Sokki is writing the transcript on this phone."
-                : r.state === "waiting"
-                  ? "This recording is on your phone. It is sent when you tap Check again and the Mac is on."
-                  : "The Mac turns it into a note. Tap Check again to fetch it."}
+            {!paired
+              ? "This recording stays on your phone. Connect Sokki on your Mac and it writes the transcript, with speakers and a summary."
+              : r.state === "waiting"
+                ? "This recording is on your phone. Sokki sends it as soon as the Mac is reachable."
+                : "The Mac turns it into a note with a summary. We'll let you know when it's ready."}
           </p>
-          {r.error && r.error !== NO_MODEL && r.state === "waiting" && (
+          {paired && r.error && r.state === "waiting" && (
             <p className="muted small">{r.error}</p>
           )}
-          <button className="secondary" disabled={checking} onClick={onCheck}>
-            {checking ? "Checking…" : "Check again"}
-          </button>
+          {!paired && (
+            <button className="primary" onClick={onConnect}>
+              Connect your Mac
+            </button>
+          )}
         </>
       )}
     </main>

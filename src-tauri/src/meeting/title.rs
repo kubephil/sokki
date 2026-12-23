@@ -31,7 +31,9 @@ const RETRY_EVERY: Duration = Duration::from_secs(60);
 /// safe yet. On 2026-11-24 heavy load on the Mac silenced the system-audio
 /// tap for the rest of a call, and nothing brings the tap back yet. Turn
 /// this on once the capture recovers from a dead tap and a test meeting
-/// under load shows no gaps in `system.flac`.
+/// under load shows no gaps in `system.flac`. Before that, let it use the
+/// model loaded for the summary (`preload.rs`): as it is, it would load a
+/// second one in the background band next to it.
 const DURING_RECORDING: bool = false;
 
 /// When the provisional title runs, if it does: `SOKKI_TEST_TITLE_AFTER_S`
@@ -207,13 +209,27 @@ mod tests {
             note_path: None,
             speakers: Vec::new(),
             warnings: Vec::new(),
+            warning_fixes: Default::default(),
             summary_missing: None,
             audio_deleted: false,
+            samples_until: None,
+            keep_audio: false,
             online: None,
             title_by_hand: false,
             title_provisional: false,
             sample: false,
             mailed: None,
+            note_only: false,
+            summary_model: None,
+            name_fixes: Vec::new(),
+            summary_updating: false,
+            mail_at: None,
+            mail_held: false,
+            mail_wanted: false,
+            post_held: false,
+            present: Vec::new(),
+            mail_confirmed: Vec::new(),
+            summary_redo: None,
         }
     }
 

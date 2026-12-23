@@ -28,12 +28,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// What notes-to-all asks for. Anything more is asked for only when the
-/// person turns on a feature that needs it ([`sign_in_with`]).
+/// What notes-to-all asks for: sending, and the address it sends from.
+/// Anything more only through [`sign_in_with`]; nothing in Sokki asks for
+/// more since the mail before a meeting was dropped (Robin, 2026-11-25).
 pub const SCOPES: &str = "https://www.googleapis.com/auth/gmail.send openid email";
-/// Headers of messages, never their bodies: what the mail before a meeting
-/// needs to see replies (card pre-meeting-mail). Restricted scope.
-pub const METADATA_SCOPE: &str = "https://www.googleapis.com/auth/gmail.metadata";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
@@ -198,11 +196,23 @@ pub fn auth_url_with(
             scope.push_str(extra);
         }
     }
+    auth_url_for(client, redirect_uri, pkce, state, &scope)
+}
+
+/// Google's consent page asking for exactly `scope` (space-separated), for
+/// other Google connections than Gmail (the calendar, `crate::gcal`).
+pub fn auth_url_for(
+    client: &Client,
+    redirect_uri: &str,
+    pkce: &Pkce,
+    state: &str,
+    scope: &str,
+) -> String {
     let params = [
         ("client_id", client.id.as_str()),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
-        ("scope", scope.as_str()),
+        ("scope", scope),
         ("code_challenge", pkce.challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("state", state),
@@ -278,9 +288,9 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Option<Result<String, 
         ))
     };
     let body = if result.is_ok() {
-        "<!doctype html><meta charset=utf-8><title>Sokki</title><body style=\"font:16px -apple-system,sans-serif;margin:64px auto;max-width:420px;text-align:center\"><h1 style=\"font-size:22px\">Gmail is connected to Sokki.</h1><p>You can close this tab.</p>"
+        "<!doctype html><meta charset=utf-8><title>Sokki</title><body style=\"font:16px -apple-system,sans-serif;margin:64px auto;max-width:420px;text-align:center\"><h1 style=\"font-size:22px\">Your Google account is connected to Sokki.</h1><p>You can close this tab.</p>"
     } else {
-        "<!doctype html><meta charset=utf-8><title>Sokki</title><body style=\"font:16px -apple-system,sans-serif;margin:64px auto;max-width:420px;text-align:center\"><h1 style=\"font-size:22px\">Gmail was not connected.</h1><p>You can close this tab and try again in Sokki.</p>"
+        "<!doctype html><meta charset=utf-8><title>Sokki</title><body style=\"font:16px -apple-system,sans-serif;margin:64px auto;max-width:420px;text-align:center\"><h1 style=\"font-size:22px\">Your Google account was not connected.</h1><p>You can close this tab and try again in Sokki.</p>"
     };
     let _ = stream.write_all(
         format!(
@@ -333,10 +343,27 @@ pub fn sign_in(client: &Client, open_browser: impl FnOnce(&str)) -> Result<Signe
     sign_in_with(client, &[], open_browser)
 }
 
-/// [`sign_in`] asking for `extra_scopes` too (e.g. [`METADATA_SCOPE`]).
+/// [`sign_in`] asking for `extra_scopes` too.
 pub fn sign_in_with(
     client: &Client,
     extra_scopes: &[&str],
+    open_browser: impl FnOnce(&str),
+) -> Result<SignedIn, GmailError> {
+    let mut scope = SCOPES.to_string();
+    for extra in extra_scopes {
+        if !scope.split(' ').any(|s| s == *extra) {
+            scope.push(' ');
+            scope.push_str(extra);
+        }
+    }
+    sign_in_for(client, &scope, open_browser)
+}
+
+/// The whole sign-in for exactly `scope` (space-separated): another Google
+/// connection than Gmail, such as the calendar (`crate::gcal`).
+pub fn sign_in_for(
+    client: &Client,
+    scope: &str,
     open_browser: impl FnOnce(&str),
 ) -> Result<SignedIn, GmailError> {
     let listener =
@@ -348,13 +375,7 @@ pub fn sign_in_with(
     let redirect = format!("http://127.0.0.1:{port}");
     let pkce = Pkce::new();
     let state = random_token(16);
-    open_browser(&auth_url_with(
-        client,
-        &redirect,
-        &pkce,
-        &state,
-        extra_scopes,
-    ));
+    open_browser(&auth_url_for(client, &redirect, &pkce, &state, scope));
     let code = wait_for_code(&listener, &state, SIGN_IN_TIMEOUT)?;
     let reply = token_call(&[
         ("code", &code),
@@ -453,7 +474,7 @@ impl<S: TokenStore> Gmail<S> {
 
 impl<S: TokenStore> Gmail<S> {
     /// A GET on the Gmail API with the person's token, refreshed as needed
-    /// (for reading replies with [`METADATA_SCOPE`]). The JSON reply.
+    /// (needs a scope beyond [`SCOPES`] to read anything). The JSON reply.
     pub fn authorized_get(&self, url: &str) -> Result<serde_json::Value, SendError> {
         let token = self.access_token()?;
         let mut resp = agent()
@@ -522,7 +543,9 @@ impl<S: TokenStore> Gmail<S> {
 
 /// The mail as an RFC 2822 message: UTF-8 headers as encoded words, the
 /// plain-text body in base64. `From` only when the mail names one (Gmail
-/// fills in the connected address otherwise).
+/// fills in the connected address otherwise). With attachments, a
+/// `multipart/mixed` message: the body first, then each file as
+/// `text/plain; charset=UTF-8`, base64, `Content-Disposition: attachment`.
 pub fn rfc2822(mail: &Mail) -> Vec<u8> {
     let mut out = String::new();
     if let Some(from) = mail.from.as_deref().and_then(crate::parse_mailbox) {
@@ -532,15 +555,92 @@ pub fn rfc2822(mail: &Mail) -> Vec<u8> {
     out.push_str(&format!("To: {}\r\n", to.join(",\r\n ")));
     out.push_str(&format!("Subject: {}\r\n", encode_words(&mail.subject)));
     out.push_str("MIME-Version: 1.0\r\n");
-    out.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
+    if mail.attachments.is_empty() {
+        push_content(&mut out, mail);
+        return out.into_bytes();
+    }
+    let boundary = boundary();
+    out.push_str(&format!(
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    out.push_str(&format!("--{boundary}\r\n"));
+    push_content(&mut out, mail);
+    for a in &mail.attachments {
+        let name = file_name_param(&a.file_name);
+        out.push_str(&format!("--{boundary}\r\n"));
+        out.push_str(&format!(
+            "Content-Type: text/plain; charset=UTF-8; name={name}\r\n"
+        ));
+        out.push_str("Content-Transfer-Encoding: base64\r\n");
+        out.push_str(&format!(
+            "Content-Disposition: attachment; filename={name}\r\n\r\n"
+        ));
+        push_base64(&mut out, &crlf(&a.content));
+    }
+    out.push_str(&format!("--{boundary}--\r\n"));
+    out.into_bytes()
+}
+
+/// The mail's content part: the text, or with HTML the text and the HTML
+/// as `multipart/alternative` (text first: clients show the last part they
+/// can display, RFC 2046 §5.1.4).
+fn push_content(out: &mut String, mail: &Mail) {
+    let text = |out: &mut String| {
+        out.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
+        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        push_base64(out, &crlf(&mail.body));
+    };
+    let Some(html) = mail.html.as_deref() else {
+        text(out);
+        return;
+    };
+    let boundary = boundary();
+    out.push_str(&format!(
+        "Content-Type: multipart/alternative;\r\n boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    out.push_str(&format!("--{boundary}\r\n"));
+    text(out);
+    out.push_str(&format!("--{boundary}\r\n"));
+    out.push_str("Content-Type: text/html; charset=UTF-8\r\n");
     out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-    let body = mail.body.replace("\r\n", "\n").replace('\n', "\r\n");
-    let encoded = STANDARD.encode(body.as_bytes());
+    push_base64(out, &crlf(html));
+    out.push_str(&format!("--{boundary}--\r\n"));
+}
+
+fn crlf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// `text` in base64, in lines of 76 characters.
+fn push_base64(out: &mut String, text: &str) {
+    let encoded = STANDARD.encode(text.as_bytes());
     for chunk in encoded.as_bytes().chunks(76) {
         out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
         out.push_str("\r\n");
     }
-    out.into_bytes()
+}
+
+/// A multipart boundary: base64 never contains "=_", so no body line can
+/// match it.
+fn boundary() -> String {
+    format!("=_sokki_{}", random_token(18))
+}
+
+/// A file name as a header parameter: quoted when plain ASCII, else an RFC
+/// 2047 encoded word in quotes, which Gmail, Apple Mail and Outlook all read
+/// (RFC 2231 is the standard, but these show the encoded word as well).
+/// One header line can run long with a long name; RFC 5322 allows up to
+/// 998 characters.
+fn file_name_param(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    if name.is_ascii() {
+        format!("\"{name}\"")
+    } else {
+        format!("\"=?UTF-8?B?{}?=\"", STANDARD.encode(name.as_bytes()))
+    }
 }
 
 fn mailbox_header(r: &Recipient) -> String {
@@ -608,11 +708,9 @@ mod tests {
             "http://127.0.0.1:5000",
             &Pkce::new(),
             "xyz",
-            &[METADATA_SCOPE, METADATA_SCOPE],
+            &["https://example.com/extra", "https://example.com/extra"],
         );
-        assert!(more.contains(
-            "openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.metadata&"
-        ));
+        assert!(more.contains("openid%20email%20https%3A%2F%2Fexample.com%2Fextra&"));
     }
 
     #[test]
@@ -636,7 +734,7 @@ mod tests {
         assert_eq!(code, "4/0Ab_c");
         let (favicon, page) = browser.join().unwrap();
         assert!(favicon.starts_with("HTTP/1.1 404"));
-        assert!(page.contains("Gmail is connected to Sokki."));
+        assert!(page.contains("Your Google account is connected to Sokki."));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -697,6 +795,8 @@ mod tests {
             ],
             subject: "Notizen: Übergabe „Launch“ mit einem sehr langen Titel, der umbricht".into(),
             body: "Hier sind die Notizen.\n\n• Größe prüfen\n".into(),
+            attachments: Vec::new(),
+            html: None,
         };
         let raw = String::from_utf8(rfc2822(&mail)).unwrap();
         assert!(raw.is_ascii());
@@ -724,5 +824,119 @@ mod tests {
         let body64: String = raw.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
         let body = String::from_utf8(STANDARD.decode(body64).unwrap()).unwrap();
         assert_eq!(body, "Hier sind die Notizen.\r\n\r\n• Größe prüfen\r\n");
+    }
+
+    #[test]
+    fn an_attachment_makes_a_multipart_message() {
+        let mail = Mail {
+            from: None,
+            to: vec![Recipient {
+                name: None,
+                email: "anna@example.com".into(),
+            }],
+            subject: "Notizen: Sync".into(),
+            body: "Hier sind die Notizen.\n".into(),
+            html: None,
+            attachments: vec![crate::Attachment {
+                file_name: "Sync 2026-11-29 Transkript.txt".into(),
+                content: "[00:01] Anna: Hallo, Größe prüfen.\n".into(),
+            }],
+        };
+        let raw = String::from_utf8(rfc2822(&mail)).unwrap();
+        assert!(raw.is_ascii());
+        let boundary = raw
+            .split("boundary=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(boundary.starts_with("=_sokki_"));
+        assert!(raw.contains("Content-Type: multipart/mixed; boundary=\""));
+        let parts: Vec<&str> = raw.split(&format!("--{boundary}")).collect();
+        // Preamble, body, attachment, closing "--".
+        assert_eq!(parts.len(), 4, "{raw}");
+        assert!(parts[3].starts_with("--\r\n"));
+        let decode = |part: &str| {
+            let b64 = part.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
+            String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap()
+        };
+        assert!(parts[1].contains("Content-Type: text/plain; charset=UTF-8\r\n"));
+        assert!(!parts[1].contains("Content-Disposition"));
+        assert_eq!(decode(parts[1]), "Hier sind die Notizen.\r\n");
+        assert!(parts[2].contains(
+            "Content-Disposition: attachment; filename=\"Sync 2026-11-29 Transkript.txt\"\r\n"
+        ));
+        assert!(parts[2].contains("Content-Transfer-Encoding: base64\r\n"));
+        assert_eq!(decode(parts[2]), "[00:01] Anna: Hallo, Größe prüfen.\r\n");
+        assert!(raw.contains(&STANDARD.encode("[00:01] Anna: Hallo, Größe prüfen.\r\n")));
+
+        // A non-ASCII name goes as an encoded word.
+        assert_eq!(
+            file_name_param("Übergabe Transkript.txt"),
+            format!(
+                "\"=?UTF-8?B?{}?=\"",
+                STANDARD.encode("Übergabe Transkript.txt")
+            )
+        );
+        assert_eq!(file_name_param("a\"b\r\n.txt"), "\"ab.txt\"");
+    }
+
+    #[test]
+    fn html_goes_next_to_the_text_as_an_alternative() {
+        let mail = Mail {
+            from: None,
+            to: vec![Recipient {
+                name: None,
+                email: "anna@example.com".into(),
+            }],
+            subject: "Notizen: Sync".into(),
+            body: "Hier sind die Notizen.\n".into(),
+            html: Some("<p>Hier sind die Notizen.</p>\n".into()),
+            attachments: vec![crate::Attachment {
+                file_name: "Sync Transkript.txt".into(),
+                content: "[00:01] Anna: Hallo.\n".into(),
+            }],
+        };
+        let raw = String::from_utf8(rfc2822(&mail)).unwrap();
+        assert!(raw.is_ascii());
+        for line in raw.lines() {
+            assert!(line.len() <= 78, "{line}");
+        }
+        let boundaries: Vec<String> = raw
+            .split("boundary=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap().to_string())
+            .collect();
+        assert_eq!(boundaries.len(), 2);
+        assert_ne!(boundaries[0], boundaries[1]);
+        // mixed › (alternative › text, html), attachment
+        let mixed: Vec<&str> = raw.split(&format!("--{}", boundaries[0])).collect();
+        assert_eq!(mixed.len(), 4, "{raw}");
+        assert!(mixed[1].starts_with("\r\nContent-Type: multipart/alternative;"));
+        assert!(mixed[2].contains("Content-Disposition: attachment;"));
+        let alt: Vec<&str> = mixed[1].split(&format!("--{}", boundaries[1])).collect();
+        assert_eq!(alt.len(), 4, "{}", mixed[1]);
+        let decode = |part: &str| {
+            let b64 = part.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
+            String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap()
+        };
+        assert!(alt[1].contains("Content-Type: text/plain; charset=UTF-8\r\n"));
+        assert_eq!(decode(alt[1]), "Hier sind die Notizen.\r\n");
+        assert!(alt[2].contains("Content-Type: text/html; charset=UTF-8\r\n"));
+        assert_eq!(decode(alt[2]), "<p>Hier sind die Notizen.</p>\r\n");
+        assert!(alt[3].starts_with("--\r\n"));
+
+        // Without attachments the alternative is the whole message.
+        let mail = Mail {
+            attachments: Vec::new(),
+            ..mail
+        };
+        let raw = String::from_utf8(rfc2822(&mail)).unwrap();
+        assert!(
+            raw.contains("MIME-Version: 1.0\r\nContent-Type: multipart/alternative;\r\n boundary=")
+        );
+        assert!(!raw.contains("multipart/mixed"));
     }
 }

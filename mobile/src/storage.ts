@@ -5,14 +5,14 @@ export interface Recording {
   startedAt: string; // ISO
   durationS: number;
   remoteId: string | null; // the Mac's meeting id once uploaded
+  liveId?: string | null; // sent to the Mac while recording: the rest goes there at the end
   state: "waiting" | "uploading" | "processing" | "done" | "failed";
   stage: string | null;
+  progress?: number | null; // 0–1 within the Mac's current stage
   error: string | null;
   title: string | null;
   summary: string | null;
   transcript: string | null;
-  /** The transcript was made on the phone (no Mac): no speakers, no summary. */
-  onPhone?: boolean;
 }
 
 const LIST_KEY = "verbatim.recordings";

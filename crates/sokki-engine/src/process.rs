@@ -9,9 +9,7 @@
 use anyhow::{bail, Result};
 use meeting_core::pipeline::{self, Hooks, PipelineConfig, SpeakerInfo, SpeakerNamer};
 use meeting_core::summary::{LlmConfig, LlmSummarizer};
-use meeting_core::{
-    Diarizer, MeetingMeta, MeetingNote, Track, TrackKind, Transcriber, Transcript,
-};
+use meeting_core::{Diarizer, MeetingMeta, MeetingNote, Track, TrackKind, Transcriber, Transcript};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,6 +40,24 @@ pub struct Settings {
     /// The person's own language, for a note with no words to go by.
     /// None: German.
     pub language: Option<meeting_core::lang::Language>,
+    /// The person's own prompt for the notes, replacing Sokki's
+    /// ([`meeting_core::summary::DEFAULT_PROMPT`]). Empty: Sokki's.
+    pub summary_prompt: String,
+    /// Check names while the summary is written, on the web when the
+    /// model can search ([`meeting_core::name_check`]). Only Claude Code
+    /// and Codex; the others ignore it.
+    pub name_check: bool,
+    /// Confusions learned by earlier name checks that are real words
+    /// ("Motion" for "Motionly"): told to the model, never replaced blindly.
+    pub name_watch: Vec<(String, String)>,
+    /// Exact fixes for the transcript ("Colibrie" → "Kolibri"), heard form
+    /// first: the person's "heard as" list. Applied before the summary.
+    /// (The Mac app passes none: learned confusions go to the model as
+    /// `name_watch`, so every change shows under the summary.)
+    pub heard_as: Vec<(String, String)>,
+    /// More people the names check never searches or changes, besides the
+    /// speakers and `user_name`: the calendar event's attendees.
+    pub name_people: Vec<String>,
 }
 
 impl Default for Settings {
@@ -55,6 +71,11 @@ impl Default for Settings {
             notes_dir: PathBuf::from("Notes"),
             llm: LlmSettings::default(),
             language: None,
+            summary_prompt: String::new(),
+            name_check: false,
+            name_watch: Vec::new(),
+            heard_as: Vec::new(),
+            name_people: Vec::new(),
         }
     }
 }
@@ -79,7 +100,7 @@ impl Settings {
     pub fn note_options(&self) -> meeting_core::note::NoteOptions {
         meeting_core::note::NoteOptions {
             footer: self.sokki_line(),
-            cloud_summary: llm::CLOUD_PROVIDERS.contains(&self.llm.provider.as_str()),
+            cloud_summary: llm::leaves_device(&self.llm.provider),
             language: self.language,
         }
     }
@@ -112,8 +133,8 @@ pub enum SummaryMissing {
     /// The language model was not ready (not running, not downloaded, no
     /// key). The host adds the summary once it is, with [`summarize_note`].
     Waiting,
-    /// The language model answered, but the summary failed. Retried only
-    /// when the person asks.
+    /// The language model answered, but the summary failed. The host tries
+    /// again (the app every 10 s, `retry_summaries`) or when the person asks.
     Failed,
 }
 
@@ -138,6 +159,23 @@ pub struct Input {
     pub warnings: Vec<String>,
     /// What was transcribed during the recording ([`crate::live`]).
     pub live: Option<crate::live::Live>,
+    /// The meeting's id (its folder name), written into the note's
+    /// frontmatter as `id:`.
+    pub id: Option<String>,
+    /// The meeting's folder: the transcript's sidecar
+    /// ([`meeting_core::note::SEGMENTS_FILE`]) goes there.
+    pub meeting_dir: Option<PathBuf>,
+    /// What the person typed during the meeting, for the note's
+    /// "Meine Notizen" section ([`meeting_core::own_notes`]).
+    pub own_notes: Option<OwnNotes>,
+}
+
+/// The person's own notes of one meeting.
+#[derive(Debug, Clone, Default)]
+pub struct OwnNotes {
+    /// The meeting's id (its folder name), written into the note.
+    pub id: String,
+    pub lines: Vec<meeting_core::own_notes::NoteLine>,
 }
 
 /// The platform parts.
@@ -155,6 +193,20 @@ pub struct Deps<'a> {
     /// Asked before the summary: `true` saves the note without it, marked
     /// as waiting, for the host's retry (the Mac app: a meeting records).
     pub hold_summary: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Called once the transcript stands, before the summary is written:
+    /// the host shows it while the summary is still being written.
+    pub transcript_ready: Option<&'a (dyn Fn(&meeting_core::Transcript) + Sync)>,
+    /// Asked right before the summary for the person's own notes as they
+    /// are now, so lines typed while the meeting was being processed go in
+    /// too. Its answer replaces [`Input::own_notes`], also `None` (the
+    /// notes file is the truth: lines deleted meanwhile are gone). Without
+    /// the hook, [`Input::own_notes`] stays.
+    pub own_notes_now: Option<&'a (dyn Fn() -> Option<OwnNotes> + Sync)>,
+    /// Whether a word is in the system's dictionary (the Mac's spell
+    /// checker): a names check never replaces a real word in the transcript
+    /// ([`meeting_core::name_check::apply`]). Without it, every word counts
+    /// as real and the transcript keeps its words.
+    pub is_word: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
 }
 
 /// The result: the note and what a meeting list shows about it.
@@ -178,13 +230,19 @@ pub struct Output {
     /// The tracks as processed (aligned, echo removed): the transcript's
     /// times refer to these.
     pub tracks: Vec<Track>,
+    /// The model that wrote the summary ([`llm::model_key`]); `None`
+    /// without one.
+    pub summary_model: Option<String>,
+    /// Names the summary's model corrected, fixed in the transcript too
+    /// ([`meeting_core::name_check`]).
+    pub name_fixes: Vec<meeting_core::name_check::AppliedFix>,
 }
 
-/// [`run`]'s error when no track has a single word: speaker detection found
-/// no turn, or every turn came back empty. A failed transcription is not
-/// this ([`pipeline::PARTS_NOT_TRANSCRIBED`]): then the audio had speech.
-/// No note is written and an earlier note stays as it was. Hosts find it
-/// with `err.downcast_ref::<NoSpeech>()`.
+/// [`run`]'s error when nothing was said: speaker detection found no turn,
+/// or all turns together hold fewer than [`MIN_WORDS`] words. A failed
+/// transcription is not this ([`pipeline::PARTS_NOT_TRANSCRIBED`]): then the
+/// audio had speech. No note is written and an earlier note stays as it was.
+/// Hosts find it with `err.downcast_ref::<NoSpeech>()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoSpeech;
 
@@ -196,15 +254,25 @@ impl std::fmt::Display for NoSpeech {
 
 impl std::error::Error for NoSpeech {}
 
-/// The pipeline heard nothing: no turn, or no word in any turn, and no
-/// transcription failed.
-fn no_speech(r: &pipeline::PipelineResult) -> bool {
-    let words = r
-        .transcript
+/// Fewer words than this in a whole meeting is nothing said. A meeting
+/// started by mistake (2026-11-27, 41 s) heard two words, a cough-length
+/// turn, and got a note titled "meeting without content". The shortest real
+/// meeting so far had 49 s and about 80 words.
+pub const MIN_WORDS: usize = 5;
+
+/// The words of all turns together.
+fn word_count(r: &pipeline::PipelineResult) -> usize {
+    r.transcript
         .segments
         .iter()
-        .any(|s| !s.text.trim().is_empty());
-    !words
+        .map(|s| s.text.split_whitespace().count())
+        .sum()
+}
+
+/// The pipeline heard nothing worth a note: fewer than [`MIN_WORDS`] words,
+/// and no transcription failed.
+fn no_speech(r: &pipeline::PipelineResult) -> bool {
+    word_count(r) < MIN_WORDS
         && !r
             .warnings
             .iter()
@@ -222,7 +290,14 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
         previous_note,
         mut warnings,
         live,
+        id,
+        meeting_dir,
+        mut own_notes,
     } = input;
+    let mut own_lines = own_notes
+        .as_ref()
+        .map(|o| meeting_core::own_notes::content_lines(&o.lines))
+        .unwrap_or_default();
     tracks.retain(|t| !t.samples.is_empty());
     if tracks.is_empty() {
         bail!("The recording has no audio.");
@@ -260,7 +335,9 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
         None => (None, None),
     };
     // Turns transcribed during the call come from there, by their audio.
-    let cached = texts.as_deref().map(|c| meeting_core::live::Cached::new(deps.transcriber, c));
+    let cached = texts
+        .as_deref()
+        .map(|c| meeting_core::live::Cached::new(deps.transcriber, c));
     let transcriber: &dyn Transcriber = match &cached {
         Some(c) => c,
         None => deps.transcriber,
@@ -301,12 +378,19 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
     for d in &result.details {
         log::warn!("{d}");
     }
+    if result.voices_merged > 0 {
+        log::info!(
+            "Speakers: joined {} speaker(s) with the same voice on one track",
+            result.voices_merged
+        );
+    }
     if no_speech(&result) {
         // Nothing was said on any track: no note (Robin, 2026-11-25: empty
         // meetings only fill the list). The host removes the meeting.
         log::info!(
-            "No speech found on any track ({} turns): no note written",
-            result.jobs
+            "No speech found on any track ({} turns, {} words): no note written",
+            result.jobs,
+            word_count(&result)
         );
         return Err(NoSpeech.into());
     }
@@ -329,6 +413,10 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
         warnings.extend(notes.lock().unwrap_or_else(|p| p.into_inner()).drain(..));
     }
 
+    if let Some(ready) = deps.transcript_ready {
+        ready(&result.transcript);
+    }
+
     // Without a ready language model the transcript is saved as it is, and
     // the summary follows later (see `summarize_note`).
     if let Some(p) = preparing {
@@ -338,20 +426,72 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
     let llm_ready = wants_llm && !held && llm::is_ready(&settings.llm, &settings.user_name);
     clock.step("waiting for the language model");
 
-    let transcript = result.transcript.clone();
+    let mut transcript = result.transcript.clone();
+    // The person's exact "heard as" fixes first: the summary reads the
+    // transcript as the note will show it.
+    // A real word is never replaced blindly (it may be meant as itself);
+    // without a dictionary every heard form counts as one.
+    if !settings.heard_as.is_empty() {
+        let blind: Vec<&(String, String)> = settings
+            .heard_as
+            .iter()
+            .filter(|(heard, _)| match deps.is_word {
+                Some(f) => !meeting_core::name_check::is_real_word(heard, &f),
+                None => false,
+            })
+            .collect();
+        for s in &mut transcript.segments {
+            for (heard, word) in &blind {
+                s.text = meeting_core::fix_word::replace(&s.text, heard, word).0;
+            }
+        }
+    }
+
+    // Notes typed while the meeting was processed count too.
+    if let Some(now) = deps.own_notes_now {
+        own_notes = now();
+        own_lines = own_notes
+            .as_ref()
+            .map(|o| meeting_core::own_notes::content_lines(&o.lines))
+            .unwrap_or_default();
+    }
 
     // Summary.
     let mut summary_missing = None;
+    // The person's CLI failed and the built-in model wrote the summary.
+    let mut built_in_did_it = false;
+    let mut added: Vec<Vec<String>> = Vec::new();
+    let mut found_names = Vec::new();
     let summary = if settings.summary && !transcript.segments.is_empty() {
         if llm_ready {
             (deps.progress)(Stage::Summarizing, None);
             // The built-in model loads here (part of the "summary" step)
             // and is freed when `model` is dropped, right after it.
-            let result = llm::open(&settings.llm, &settings.user_name).and_then(|model| {
-                summarize_logged(
-                    &LlmSummarizer::new(summary_config(settings, &model)),
+            let added_cell = Mutex::new(Vec::new());
+            let names_cell = Mutex::new(Vec::new());
+            let result = llm::run_job(&settings.llm, &settings.user_name, false, |model| {
+                let (summary, names) = summarize_checked(
+                    &LlmSummarizer::new(with_name_check(
+                        summary_config(settings, model),
+                        settings,
+                        &transcript,
+                    )),
                     &transcript,
-                )
+                )?;
+                *names_cell.lock().unwrap_or_else(|p| p.into_inner()) = names;
+                // With the model still loaded: what the transcript adds to
+                // the person's own lines.
+                if !own_lines.is_empty() {
+                    *added_cell.lock().unwrap_or_else(|p| p.into_inner()) =
+                        combine_logged(&own_lines, &transcript, settings, model);
+                }
+                Ok(summary)
+            });
+            added = added_cell.into_inner().unwrap_or_else(|p| p.into_inner());
+            found_names = names_cell.into_inner().unwrap_or_else(|p| p.into_inner());
+            let result = result.map(|(summary, fell_back)| {
+                built_in_did_it = fell_back;
+                summary
             });
             clock.step("summary");
             match result {
@@ -372,10 +512,38 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
         None
     };
 
+    // Names the summary corrected: the transcript says them right too.
+    let name_fixes = match &summary {
+        Some(s) if !found_names.is_empty() => {
+            let mut people = transcript.speakers();
+            if !settings.user_name.trim().is_empty() {
+                people.push(settings.user_name.clone());
+            }
+            people.extend(settings.name_people.iter().cloned());
+            let usable = meeting_core::name_check::usable(&found_names, &people);
+            let text = summary_text(s);
+            let all_words = |_: &str| true;
+            let is_word: &dyn Fn(&str) -> bool = match deps.is_word {
+                Some(f) => f,
+                None => &all_words,
+            };
+            let applied = meeting_core::name_check::apply(&mut transcript, &usable, &text, is_word);
+            log::info!(
+                "Names check: {} reported, {} used, {} fixed in the transcript",
+                found_names.len(),
+                usable.len(),
+                applied.len()
+            );
+            applied
+        }
+        _ => Vec::new(),
+    };
+
     // The note.
     (deps.progress)(Stage::Writing, None);
     let note = MeetingNote {
         meta: MeetingMeta {
+            id,
             started_at,
             duration_s,
             source_app,
@@ -389,11 +557,41 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
             let _ = std::fs::remove_file(&old);
         }
     }
-    let note_path = meeting_core::note::write_note(
-        &settings.notes_dir,
-        &note,
-        &settings.note_options(),
-    )?;
+    let mut opts = settings.note_options();
+    if built_in_did_it {
+        opts.cloud_summary = false;
+    }
+    let summary_model = note
+        .summary
+        .as_ref()
+        .map(|_| written_by(settings, built_in_did_it));
+    let note_path = meeting_core::note::write_note(&settings.notes_dir, &note, &opts)?;
+    // Lines typed while the summary was written count too (the page keeps
+    // the editor open); each keeps the additions of its line read before.
+    // `None` is the truth here too: the notes were deleted meanwhile.
+    if let Some(now) = deps.own_notes_now {
+        let later = now();
+        let lines = later
+            .as_ref()
+            .map(|o| meeting_core::own_notes::content_lines(&o.lines))
+            .unwrap_or_default();
+        if lines != own_lines {
+            added = additions_for(&lines, &own_lines, &added);
+            own_lines = lines;
+            own_notes = later;
+        }
+    }
+    if let Some(o) = own_notes.as_ref().filter(|_| !own_lines.is_empty()) {
+        write_own_notes(&note_path, &o.id, &own_lines, &added)?;
+    }
+    // Times, tracks and speaker ids per paragraph, for the index
+    // (`crates/sokki-index`). A failure costs the index its exact times,
+    // never the note.
+    if let Some(dir) = &meeting_dir {
+        if let Err(e) = meeting_core::note::write_segment_lines(dir, &note.transcript) {
+            log::warn!("No segments.jsonl for the index: {e:#}");
+        }
+    }
     let title = meeting_core::note::note_title(&note);
     clock.step("writing the note");
     clock.finish();
@@ -413,6 +611,8 @@ pub fn run(input: Input, deps: Deps, settings: &Settings) -> Result<Output> {
         online,
         transcript,
         tracks,
+        summary_model,
+        name_fixes,
     })
 }
 
@@ -424,13 +624,19 @@ pub struct Summarized {
     pub note_path: PathBuf,
     /// The summary's title, if it has one.
     pub title: Option<String>,
+    /// The model that wrote it ([`llm::model_key`]).
+    pub summary_model: String,
 }
 
 /// Adds the summary to a note written without one (the language model was
 /// not ready then), from the note's own transcript, so it works after the
 /// audio is deleted and keeps the person's edits. Fails when the note has
 /// no transcript or has a summary already.
-pub fn summarize_note(note_path: &Path, settings: &Settings) -> Result<Summarized> {
+pub fn summarize_note(
+    note_path: &Path,
+    settings: &Settings,
+    own_notes: Option<&OwnNotes>,
+) -> Result<Summarized> {
     use anyhow::Context;
     let md = std::fs::read_to_string(note_path)
         .with_context(|| format!("reading {}", note_path.display()))?;
@@ -438,12 +644,32 @@ pub fn summarize_note(note_path: &Path, settings: &Settings) -> Result<Summarize
     if transcript.segments.is_empty() {
         bail!("the note has no transcript to summarize");
     }
-    let model = llm::open(&settings.llm, &settings.user_name)?;
-    let summary =
-        summarize_logged(&LlmSummarizer::new(summary_config(settings, &model)), &transcript)?;
-    drop(model);
-    let new_md =
-        meeting_core::note::add_summary(&md, &summary, &settings.note_options()).context("the note has a summary already")?;
+    let own_lines = own_notes
+        .map(|o| meeting_core::own_notes::content_lines(&o.lines))
+        .unwrap_or_default();
+    let ((summary, added), built_in_did_it) =
+        llm::run_job(&settings.llm, &settings.user_name, false, |model| {
+            let summary = summarize_logged(
+                &LlmSummarizer::new(summary_config(settings, model)),
+                &transcript,
+            )?;
+            let added = if own_lines.is_empty() {
+                Vec::new()
+            } else {
+                combine_logged(&own_lines, &transcript, settings, model)
+            };
+            Ok((summary, added))
+        })?;
+    let mut opts = settings.note_options();
+    if built_in_did_it {
+        opts.cloud_summary = false;
+    }
+    let summary_model = written_by(settings, built_in_did_it);
+    let mut new_md = meeting_core::note::add_summary(&md, &summary, &opts)
+        .context("the note has a summary already")?;
+    if let Some(o) = own_notes.filter(|_| !own_lines.is_empty()) {
+        new_md = meeting_core::own_notes::set_section(&new_md, &o.id, &blocks(&own_lines, &added));
+    }
     let title = Some(summary.title.trim().to_string()).filter(|t| !t.is_empty());
     let new_stem = note_path
         .file_stem()
@@ -471,6 +697,7 @@ pub fn summarize_note(note_path: &Path, settings: &Settings) -> Result<Summarize
                     return Ok(Summarized {
                         note_path: path,
                         title,
+                        summary_model,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -487,7 +714,93 @@ pub fn summarize_note(note_path: &Path, settings: &Settings) -> Result<Summarize
     Ok(Summarized {
         note_path: note_path.to_path_buf(),
         title,
+        summary_model,
     })
+}
+
+/// A new summary for a note that has one ("Neu zusammenfassen"), from its
+/// transcript with the prompt and model set now.
+pub struct Rewrite {
+    pub summary: meeting_core::MeetingSummary,
+    pub summary_model: String,
+    options: meeting_core::note::NoteOptions,
+}
+
+impl Rewrite {
+    /// `md` with the new summary where the old one stood; title, own notes
+    /// and transcript stay. `None` when `md` has no summary sections.
+    pub fn apply(&self, md: &str) -> Option<String> {
+        let new = meeting_core::summary_names::replace_summary_sections(md, &self.summary)?;
+        Some(meeting_core::note::update_footer(&new, &self.options))
+    }
+}
+
+/// Writes nothing: the caller puts the result into the note as it is then.
+pub fn rewrite_summary(md: &str, settings: &Settings) -> Result<Rewrite> {
+    let transcript = meeting_core::note::transcript_from_note(md);
+    if transcript.segments.is_empty() {
+        bail!("the note has no transcript to summarize");
+    }
+    let (summary, built_in_did_it) =
+        llm::run_job(&settings.llm, &settings.user_name, false, |model| {
+            summarize_logged(
+                &LlmSummarizer::new(summary_config(settings, model)),
+                &transcript,
+            )
+        })?;
+    // An empty answer must not wipe the summary that is there.
+    if summary.summary.trim().is_empty() && summary.tldr.trim().is_empty() {
+        bail!("the model gave no summary");
+    }
+    let mut options = settings.note_options();
+    if built_in_did_it {
+        options.cloud_summary = false;
+    }
+    Ok(Rewrite {
+        summary,
+        summary_model: written_by(settings, built_in_did_it),
+        options,
+    })
+}
+
+/// Brings the summary of note `md` (renamed already) along with a speaker
+/// named again ([`meeting_core::summary_names`]). The model is the one set
+/// for summaries, in the background band; when it isn't ready the names
+/// are replaced word by word. Writes nothing: the caller applies the
+/// outcome when the note still has the summary it was made from.
+pub fn summary_after_rename(
+    md: &str,
+    rename: &meeting_core::summary_names::Rename,
+    hand_edited: bool,
+    settings: &Settings,
+) -> meeting_core::summary_names::Outcome {
+    let ready = || settings.summary && llm::is_ready(&settings.llm, &settings.user_name);
+    meeting_core::summary_names::update(
+        md,
+        rename,
+        hand_edited,
+        |system, user| {
+            if !ready() {
+                bail!("the summary model is not ready");
+            }
+            llm::run_job(&settings.llm, &settings.user_name, true, |model| {
+                LlmSummarizer::new(summary_config(settings, model)).chat_plain(system, user)
+            })
+            .map(|(answer, _)| answer)
+        },
+        |transcript| {
+            if !ready() {
+                bail!("the summary model is not ready");
+            }
+            llm::run_job(&settings.llm, &settings.user_name, true, |model| {
+                summarize_logged(
+                    &LlmSummarizer::new(summary_config(settings, model)),
+                    transcript,
+                )
+            })
+            .map(|(summary, _)| summary)
+        },
+    )
 }
 
 /// A title for a meeting that still records, from what its live transcript
@@ -497,17 +810,157 @@ pub fn provisional_title(heard: &str, settings: &Settings, background: bool) -> 
     if heard.split_whitespace().next().is_none() {
         bail!("nothing heard yet");
     }
-    let model = llm::open_with(&settings.llm, &settings.user_name, background)?;
-    LlmSummarizer::new(summary_config(settings, &model)).provisional_title(heard)
+    llm::run_job(&settings.llm, &settings.user_name, background, |model| {
+        LlmSummarizer::new(summary_config(settings, model)).provisional_title(heard)
+    })
+    .map(|(title, _)| title)
+}
+
+/// The model that wrote a summary: the person's, or the built-in one that
+/// stood in for their CLI.
+fn written_by(settings: &Settings, built_in_did_it: bool) -> String {
+    if built_in_did_it {
+        llm::model_key(&LlmSettings {
+            provider: llm::BUILTIN.into(),
+            ..settings.llm.clone()
+        })
+    } else {
+        llm::model_key(&settings.llm)
+    }
 }
 
 /// The language model config for summaries: the person's dictionary goes
-/// into the prompt, so names come out spelled right.
+/// into the prompt, so names come out spelled right; their own prompt too.
 fn summary_config(settings: &Settings, model: &llm::Llm) -> LlmConfig {
     LlmConfig {
         glossary: settings.glossary.clone(),
+        prompt: settings.summary_prompt.trim().to_string(),
         ..model.config()
     }
+}
+
+/// The additions for `lines` from those made for `before` (`added`), by
+/// the line's text, each old line used once and in order (repeated lines
+/// such as "-" pair one to one): a line typed or changed since has none.
+fn additions_for(lines: &[String], before: &[String], added: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut next = 0;
+    lines
+        .iter()
+        .map(|l| match before[next..].iter().position(|b| b == l) {
+            Some(i) => {
+                let at = next + i;
+                next = at + 1;
+                added.get(at).cloned().unwrap_or_default()
+            }
+            None => Vec::new(),
+        })
+        .collect()
+}
+
+/// The person's lines with Sokki's additions (none where `added` has none).
+fn blocks(lines: &[String], added: &[Vec<String>]) -> Vec<meeting_core::own_notes::NoteBlock> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| meeting_core::own_notes::NoteBlock {
+            line: l.clone(),
+            added: added.get(i).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Puts the "Meine Notizen" section into a written note.
+fn write_own_notes(
+    note_path: &Path,
+    id: &str,
+    lines: &[String],
+    added: &[Vec<String>],
+) -> Result<()> {
+    use anyhow::Context;
+    let md = std::fs::read_to_string(note_path)
+        .with_context(|| format!("reading {}", note_path.display()))?;
+    let new_md = meeting_core::own_notes::set_section(&md, id, &blocks(lines, added));
+    std::fs::write(note_path, new_md).with_context(|| format!("writing {}", note_path.display()))
+}
+
+/// What the transcript adds to each own note line; nothing (logged) when
+/// the model fails, so the note keeps the person's lines either way.
+fn combine_logged(
+    lines: &[String],
+    transcript: &Transcript,
+    settings: &Settings,
+    model: &llm::Llm,
+) -> Vec<Vec<String>> {
+    let started = Instant::now();
+    // Its own client: plain replies, not the summary's JSON schema.
+    let llm = LlmSummarizer::new(summary_config(settings, model));
+    match llm.combine_notes(lines, transcript) {
+        Ok(added) => {
+            log::info!(
+                "Own notes: {} lines, {} with additions, {:.1} s",
+                lines.len(),
+                added.iter().filter(|a| !a.is_empty()).count(),
+                started.elapsed().as_secs_f64()
+            );
+            added
+        }
+        Err(e) => {
+            log::warn!("Own notes: no additions: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// A summary's words, for counting where a name stands in it.
+fn summary_text(s: &meeting_core::MeetingSummary) -> String {
+    let mut t = vec![s.title.clone(), s.tldr.clone(), s.summary.clone()];
+    t.extend(s.decisions.iter().cloned());
+    t.extend(s.action_items.iter().map(|a| a.text.clone()));
+    t.join("\n")
+}
+
+/// `cfg` with the names check, when it is on and the model is Claude Code
+/// or Codex (they can allow web search alone; `cli_llm`). People from the
+/// meeting are named in the rule, never searched.
+fn with_name_check(mut cfg: LlmConfig, settings: &Settings, transcript: &Transcript) -> LlmConfig {
+    use meeting_core::cli_llm::CliKind;
+    use meeting_core::summary::Backend;
+    if settings.name_check && matches!(cfg.backend, Backend::Cli(CliKind::Claude | CliKind::Codex))
+    {
+        let mut people = transcript.speakers();
+        if !settings.user_name.trim().is_empty() && !people.contains(&settings.user_name) {
+            people.push(settings.user_name.clone());
+        }
+        for p in &settings.name_people {
+            if !p.trim().is_empty() && !people.contains(p) {
+                people.push(p.clone());
+            }
+        }
+        cfg.name_check = Some(meeting_core::name_check::NameCheck {
+            web: true,
+            people,
+            watch: settings.name_watch.clone(),
+        });
+    }
+    cfg
+}
+
+/// [`summarize_logged`], plus the names the check found (none without it).
+fn summarize_checked(
+    llm: &LlmSummarizer,
+    transcript: &Transcript,
+) -> Result<(
+    meeting_core::MeetingSummary,
+    Vec<meeting_core::name_check::NameFix>,
+)> {
+    let names = std::sync::Mutex::new(Vec::new());
+    let summary = summarize_logged_with(llm, transcript, |st| {
+        *names.lock().unwrap_or_else(|p| p.into_inner()) = st.name_fixes.clone();
+    })?;
+    Ok((
+        summary,
+        names.into_inner().unwrap_or_else(|p| p.into_inner()),
+    ))
 }
 
 /// Summarizes and logs how: size, single request or parts, time.
@@ -515,10 +968,19 @@ fn summarize_logged(
     llm: &LlmSummarizer,
     transcript: &Transcript,
 ) -> Result<meeting_core::MeetingSummary> {
+    summarize_logged_with(llm, transcript, |_| {})
+}
+
+fn summarize_logged_with(
+    llm: &LlmSummarizer,
+    transcript: &Transcript,
+    stats: impl FnOnce(&meeting_core::summary::SummaryStats),
+) -> Result<meeting_core::MeetingSummary> {
     let started = Instant::now();
     let cfg = llm.config();
     match llm.summarize_with_stats(transcript) {
         Ok((summary, st)) => {
+            stats(&st);
             let how = if st.map_reduce {
                 format!("in {} parts", st.chunks)
             } else {
@@ -631,11 +1093,15 @@ fn minutes(seconds: f64) -> String {
 
 /// Expands a leading `~/` in a configured path.
 pub fn expand_home(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(rest),
+    // Windows has no HOME: `meeting_core`'s home falls back to USERPROFILE.
+    match path.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            path.strip_prefix("~\\")
+        } else {
+            None
+        }
+    }) {
+        Some(rest) => meeting_core::cli_llm::home_dir().join(rest),
         None => Path::new(path).to_path_buf(),
     }
 }
@@ -684,6 +1150,9 @@ mod tests {
                 previous_note: None,
                 warnings: vec![],
                 live: None,
+                id: None,
+                meeting_dir: None,
+                own_notes: None,
             },
             Deps {
                 transcriber: &Parrot,
@@ -692,6 +1161,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
@@ -719,6 +1191,9 @@ mod tests {
             previous_note: None,
             warnings: vec![],
             live: None,
+            id: None,
+            meeting_dir: None,
+            own_notes: None,
         }
     }
 
@@ -747,8 +1222,15 @@ mod tests {
                     "decisions": [],
                     "action_items": []
                 });
+                // The own-notes request gets its own answer.
+                let content = if String::from_utf8_lossy(&body).contains("My notes:") {
+                    serde_json::json!({"notes": [{"n": 1, "added": ["Im Test geklärt"]}]})
+                        .to_string()
+                } else {
+                    summary.to_string()
+                };
                 let reply = serde_json::json!({
-                    "choices": [{"message": {"content": summary.to_string()}}],
+                    "choices": [{"message": {"content": content}}],
                     "data": []
                 })
                 .to_string();
@@ -792,6 +1274,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
@@ -806,7 +1291,7 @@ mod tests {
         // Later the model is there: the same note gets its summary and the
         // title's name.
         let settings = llm_settings(&fake_llm(), &dir);
-        let done = summarize_note(&out.note_path, &settings).unwrap();
+        let done = summarize_note(&out.note_path, &settings, None).unwrap();
         assert_eq!(done.title.as_deref(), Some("Test plan"));
         assert_eq!(
             done.note_path.file_name().unwrap().to_str().unwrap(),
@@ -823,7 +1308,184 @@ mod tests {
         assert!(md.ends_with(&format!("\n\n{line}\n")), "{md}");
         assert!(meeting_core::note::split_note(&md).summary.ends_with(line));
         // Only once.
-        assert!(summarize_note(&done.note_path, &settings).is_err());
+        assert!(summarize_note(&done.note_path, &settings, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Own notes: the lines go into the note word for word, also while the
+    /// summary waits; with the model, Sokki's additions go under them.
+    #[test]
+    fn additions_follow_their_lines_once_each() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let before = s(&["-", "Budget?", "-"]);
+        let added = vec![s(&["a"]), s(&["b"]), s(&["c"])];
+        // A new line in front, one changed: the rest keep theirs, in order.
+        let lines = s(&["Neu", "-", "Budget klären", "-"]);
+        assert_eq!(
+            additions_for(&lines, &before, &added),
+            vec![vec![], s(&["a"]), vec![], s(&["c"])]
+        );
+    }
+
+    #[test]
+    fn own_notes_go_into_the_note() {
+        let dir = std::env::temp_dir().join(format!("sokki-engine-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = OwnNotes {
+            id: "2026-11-19_10-00-00".into(),
+            lines: vec![
+                meeting_core::own_notes::NoteLine {
+                    text: "Testplan?".into(),
+                    t: Some(1),
+                },
+                meeting_core::own_notes::NoteLine {
+                    text: String::new(),
+                    t: None,
+                },
+                meeting_core::own_notes::NoteLine {
+                    text: "- offen".into(),
+                    t: Some(2),
+                },
+            ],
+        };
+        let progress = |_s: Stage, _p: Option<f32>| {};
+        let deps = || Deps {
+            transcriber: &Parrot,
+            diarizer: Box::new(WholeTrack),
+            diarizer_notes: None,
+            namer: None,
+            progress: &progress,
+            hold_summary: None,
+            transcript_ready: None,
+            own_notes_now: None,
+            is_word: None,
+        };
+        // No model: the lines alone.
+        let waiting = llm_settings("http://127.0.0.1:9/v1", &dir);
+        let mut input = mic_input(3.0);
+        input.own_notes = Some(own.clone());
+        let out = run(input, deps(), &waiting).unwrap();
+        let md = std::fs::read_to_string(&out.note_path).unwrap();
+        assert!(
+            md.contains("## Meine Notizen\n\n- Testplan?\n- offen\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("id: 2026-11-19_10-00-00\nown_notes: true\n---"),
+            "{md}"
+        );
+        // The summary comes later, and the additions with it.
+        let settings = llm_settings(&fake_llm(), &dir);
+        let done = summarize_note(&out.note_path, &settings, Some(&own)).unwrap();
+        let md = std::fs::read_to_string(&done.note_path).unwrap();
+        let parts = meeting_core::note::split_note(&md);
+        assert_eq!(parts.own_notes, "- Testplan?\n  - Im Test geklärt\n- offen");
+        assert!(parts.summary.contains("We talked about the test."), "{md}");
+        assert!(!parts.summary.contains("Testplan?"));
+        // With the model ready at once: the same in one run.
+        let mut input = mic_input(3.0);
+        input.own_notes = Some(own);
+        let out = run(input, deps(), &settings).unwrap();
+        let md = std::fs::read_to_string(&out.note_path).unwrap();
+        assert_eq!(
+            meeting_core::note::split_note(&md).own_notes,
+            "- Testplan?\n  - Im Test geklärt\n- offen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Robin (2026-12-15): notes typed while the meeting is processed still
+    /// reach the summary, and the transcript shows before the summary is
+    /// written. Processing started with no notes; they came meanwhile.
+    #[test]
+    fn notes_typed_while_processing_reach_the_summary() {
+        let dir = std::env::temp_dir().join(format!("sokki-engine-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let typed = OwnNotes {
+            id: "2026-12-15_10-00-00".into(),
+            lines: vec![meeting_core::own_notes::NoteLine {
+                text: "Testplan?".into(),
+                t: None,
+            }],
+        };
+        let shown = Mutex::new(Vec::<(String, usize)>::new());
+        let progress = |s: Stage, _p: Option<f32>| {
+            shown
+                .lock()
+                .unwrap()
+                .push((s.as_str().to_string(), usize::MAX));
+        };
+        let ready = |t: &meeting_core::Transcript| {
+            shown
+                .lock()
+                .unwrap()
+                .push(("transcript".into(), t.segments.len()));
+        };
+        // A line typed while the summary is written comes with the second
+        // read, before the note is written.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = AtomicUsize::new(0);
+        let now = || {
+            let mut notes = typed.clone();
+            if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                notes.lines.push(meeting_core::own_notes::NoteLine {
+                    text: "Budget klären".into(),
+                    t: None,
+                });
+            }
+            Some(notes)
+        };
+        let settings = llm_settings(&fake_llm(), &dir);
+        let mut input = mic_input(3.0);
+        input.own_notes = None;
+        let out = run(
+            input,
+            Deps {
+                transcriber: &Parrot,
+                diarizer: Box::new(WholeTrack),
+                diarizer_notes: None,
+                namer: None,
+                progress: &progress,
+                hold_summary: None,
+                transcript_ready: Some(&ready),
+                own_notes_now: Some(&now),
+                is_word: None,
+            },
+            &settings,
+        )
+        .unwrap();
+        let md = std::fs::read_to_string(&out.note_path).unwrap();
+        assert_eq!(
+            meeting_core::note::split_note(&md).own_notes,
+            "- Testplan?\n  - Im Test geklärt\n- Budget klären",
+            "{md}"
+        );
+        let shown = shown.into_inner().unwrap();
+        let at = |what: &str| shown.iter().position(|(s, _)| s == what).unwrap();
+        assert!(at("transcript") < at("summarizing"), "{shown:?}");
+        assert!(shown[at("transcript")].1 > 0, "{shown:?}");
+        // Notes deleted while the summary is written are gone from the note.
+        let gone = AtomicUsize::new(0);
+        let now = || (gone.fetch_add(1, Ordering::SeqCst) == 0).then(|| typed.clone());
+        let progress = |_s: Stage, _p: Option<f32>| {};
+        let out = run(
+            mic_input(3.0),
+            Deps {
+                transcriber: &Parrot,
+                diarizer: Box::new(WholeTrack),
+                diarizer_notes: None,
+                namer: None,
+                progress: &progress,
+                hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: Some(&now),
+                is_word: None,
+            },
+            &settings,
+        )
+        .unwrap();
+        let md = std::fs::read_to_string(&out.note_path).unwrap();
+        assert_eq!(meeting_core::note::split_note(&md).own_notes, "", "{md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -847,13 +1509,20 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
         .unwrap();
         let md = std::fs::read_to_string(&out.note_path).unwrap();
         assert!(md.contains("We talked about the test."), "{md}");
-        assert!(md.trim_end().ends_with("Dictation app and meeting notetaker: sokki.org"), "{md}");
+        assert!(
+            md.trim_end()
+                .ends_with("Dictation app and meeting notetaker: sokki.org"),
+            "{md}"
+        );
 
         // Mails and posts get the same line from the same place (English:
         // the summary is).
@@ -896,6 +1565,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: Some(&hold),
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
@@ -914,6 +1586,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: Some(&not_held),
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
@@ -950,6 +1625,9 @@ mod tests {
                 previous_note: None,
                 warnings: vec![],
                 live: None,
+                id: None,
+                meeting_dir: None,
+                own_notes: None,
             },
             Deps {
                 transcriber: &Parrot,
@@ -958,6 +1636,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &Settings::default(),
         )
@@ -971,6 +1652,24 @@ mod tests {
     impl Transcriber for Silence {
         fn transcribe(&self, _samples: &[f32]) -> Result<String> {
             Ok("  ".into())
+        }
+    }
+
+    /// Hears two words, as in a meeting started by mistake.
+    struct TwoWords;
+
+    impl Transcriber for TwoWords {
+        fn transcribe(&self, _samples: &[f32]) -> Result<String> {
+            Ok("Okay gut.".into())
+        }
+    }
+
+    /// Hears a short real sentence.
+    struct Sentence;
+
+    impl Transcriber for Sentence {
+        fn transcribe(&self, _samples: &[f32]) -> Result<String> {
+            Ok("Lass uns morgen um zehn weitermachen.".into())
         }
     }
 
@@ -1008,6 +1707,9 @@ mod tests {
                 previous_note: None,
                 warnings: vec![],
                 live: None,
+                id: None,
+                meeting_dir: None,
+                own_notes: None,
             },
             Deps {
                 transcriber,
@@ -1016,6 +1718,9 @@ mod tests {
                 namer: None,
                 progress: &progress,
                 hold_summary: None,
+                transcript_ready: None,
+                own_notes_now: None,
+                is_word: None,
             },
             &settings,
         )
@@ -1030,6 +1735,28 @@ mod tests {
         assert_eq!(err.downcast_ref::<NoSpeech>(), Some(&NoSpeech));
         let notes = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(notes, 0, "no note in {}", dir.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_words_are_nothing_said() {
+        let dir =
+            std::env::temp_dir().join(format!("sokki-engine-twowords-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = run_two_tracks(&TwoWords, &dir).unwrap_err();
+        assert_eq!(err.downcast_ref::<NoSpeech>(), Some(&NoSpeech));
+        let notes = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(notes, 0, "no note in {}", dir.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_sentence_gets_a_note() {
+        let dir =
+            std::env::temp_dir().join(format!("sokki-engine-sentence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = run_two_tracks(&Sentence, &dir).expect("a note");
+        assert!(out.note_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

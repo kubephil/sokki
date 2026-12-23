@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { FixWordLayer } from "./FixWord";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
   ArrowLeft,
   FolderOpen,
   Loader2,
+  Mic,
   Pencil,
   RotateCcw,
   Settings,
@@ -17,12 +19,20 @@ import {
   selectedLanguageModel,
 } from "../models/LanguageModels";
 import { useModelsTab } from "@/stores/modelsTabStore";
+import { SummaryActions } from "./SummaryActions";
+import { NotesModelLine } from "./NotesModelLine";
+import { NameFixesLine } from "./NameFixesLine";
 import {
   ReaderToolbar,
   SummaryView,
   TranscriptView,
+  lineAt,
+  parseTranscriptLine,
+  stampSeconds,
+  useMailPreview,
   useMeetingNote,
 } from "./MeetingDetails";
+import { PlayFrom } from "./PlayFrom";
 import {
   byDay,
   dayHeader,
@@ -33,18 +43,49 @@ import {
   readerWhen,
   time,
 } from "./meetingDates";
-import { useMeetingStore } from "@/stores/meetingStore";
+import { deleteBlock, listOrder, useMeetingStore } from "@/stores/meetingStore";
+import { usePressAway } from "@/hooks/usePressAway";
+import { notify } from "@/stores/noticeStore";
 import { useFormatLocale } from "./useFormatLocale";
 import { PhoneLink } from "./PhoneLink";
 import { MailSettings } from "./MailSettings";
+import { useOsType } from "@/hooks/useOsType";
+import { SpeakerChips } from "./SpeakerChips";
+import { useSpeakerMark } from "@/stores/speakerMarkStore";
+import { MailLines } from "./MailWaiting";
+import {
+  EarlyColumn,
+  MailChoiceLine,
+  SummaryPending,
+  isProcessing,
+} from "./Processing";
 import { LiveTranscript, SampleCard, SampleTag } from "./SampleMeeting";
+import {
+  CombinedView,
+  LiveColumn,
+  NotesEditor,
+  rememberView,
+  rememberedView,
+  ViewSwitch,
+  type NoteView,
+} from "./OwnNotes";
+import { SlackHuddles } from "./SlackHuddles";
+import { MeetingWorkflows, useMeetingRun } from "./MeetingWorkflows";
+import { RecordingStart, REMINDERS_ANCHOR } from "./RecordingStart";
+import { CHAT_NOTICE_ANCHOR, ChatNoticeSetting } from "./ChatNotice";
+import { CalendarSources } from "./CalendarSources";
 import {
   commands,
   events,
   type LlmStatus,
+  type MeetingNoteParts,
   type MeetingRecord,
   type MeetingSettings as MeetingSettingsType,
+  type SummaryWait,
 } from "@/bindings";
+import { FixButton } from "@/lib/fix";
+import { gigabytes } from "@/hooks/useSummaryModel";
+import { CLI_INFO, isCli, useFoundClis } from "../models/CliModels";
 import { useSettings } from "../../../hooks/useSettings";
 import { formatDateTime } from "@/utils/dateFormat";
 import { SettingsGroup } from "../../ui/SettingsGroup";
@@ -53,6 +94,7 @@ import { ToggleSwitch } from "../../ui/ToggleSwitch";
 import { Switch } from "../../ui/Switch";
 import { Input } from "../../ui/Input";
 import { Button } from "../../ui/Button";
+import { Dropdown } from "../../ui/Dropdown";
 import { Tooltip } from "../../ui/Tooltip";
 
 /** Opens Models → Language model (App switches section on this event). */
@@ -98,7 +140,7 @@ const SUPPORT_URL = "https://sokki.org/sponsor/?s=line";
 
 /**
  * The Sokki line under every summary, shown as it will read. On for
- * everyone; only a supporter (at least €20 paid, proven by a code) gets a
+ * everyone; only a supporter (a supporter licence from €15, proven by a code) gets a
  * switch. Processing checks the stored code itself, so this only shows it.
  */
 const SokkiLine: React.FC<{
@@ -146,7 +188,7 @@ const SokkiLine: React.FC<{
           ) : (
             <>
               {line.slice(0, site)}
-              <span className="text-logo-primary">{SITE}</span>
+              <span className="text-accent-ink">{SITE}</span>
               {line.slice(site + SITE.length)}
             </>
           )}
@@ -162,7 +204,7 @@ const SokkiLine: React.FC<{
               {!entering && (
                 <button
                   type="button"
-                  className="text-logo-primary hover:underline"
+                  className="text-accent-ink hover:underline"
                   onClick={() => setEntering(true)}
                 >
                   {t("meetings.settings.supporterEnter")}
@@ -188,7 +230,7 @@ const SokkiLine: React.FC<{
               </div>
             )}
             {invalid && (
-              <p className="text-xs text-red-500 mt-1">
+              <p className="text-xs text-error mt-1">
                 {t("meetings.settings.supporterCodeInvalid")}
               </p>
             )}
@@ -208,140 +250,17 @@ const SokkiLine: React.FC<{
   );
 };
 
-/** Speaker names of a meeting; click one to rename it (and remember the voice). */
-const Speakers: React.FC<{ record: MeetingRecord; onDone: () => void }> = ({
-  record,
-  onDone,
-}) => {
-  const { t } = useTranslation();
-  const [editing, setEditing] = useState<string | null>(null);
-  const [name, setName] = useState("");
-  // Invented voices aren't worth remembering.
-  const [remember, setRemember] = useState(!record.sample);
-  const [error, setError] = useState<string | null>(null);
-  if (record.speakers.length === 0 || record.status.kind !== "done")
-    return null;
-
-  const save = async () => {
-    if (!editing) return;
-    const result = await commands.renameMeetingSpeaker(
-      record.id,
-      editing,
-      name,
-      remember,
-    );
-    if (result.status === "ok") {
-      setEditing(null);
-      setError(null);
-      onDone();
-    } else {
-      setError(result.error);
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-1.5">
-        {record.speakers.map((sp) => (
-          <button
-            key={sp}
-            type="button"
-            className="h-[22px] px-2 inline-flex items-center rounded-md bg-wash text-[11px] font-medium text-ink-2 hover:text-text cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-logo-primary"
-            title={t("meetings.renameSpeaker")}
-            onClick={() => {
-              setEditing(sp);
-              setName(sp.startsWith("Speaker ") ? "" : sp);
-              setError(null);
-            }}
-          >
-            {sp}
-          </button>
-        ))}
-      </div>
-      {editing && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-ink-3">{editing} →</span>
-          <Input
-            autoFocus
-            value={name}
-            placeholder={t("meetings.newName")}
-            onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void save();
-              if (e.key === "Escape") setEditing(null);
-            }}
-          />
-          <label className="flex items-center gap-1 text-xs">
-            <input
-              type="checkbox"
-              checked={remember}
-              onChange={(e) => setRemember(e.target.checked)}
-            />
-            {t("meetings.rememberVoice")}
-          </label>
-          <Button size="sm" onClick={() => void save()} disabled={!name.trim()}>
-            {t("meetings.save")}
-          </Button>
-        </div>
-      )}
-      {error && <div className="text-xs text-red-500">{error}</div>}
-    </div>
-  );
-};
-
-/** Remembered voices, with delete. */
-const VoiceProfiles: React.FC = () => {
-  const { t } = useTranslation();
-  const [names, setNames] = useState<string[]>([]);
-  const load = useCallback(async () => {
-    const r = await commands.listVoiceProfiles();
-    if (r.status === "ok") setNames(r.data);
-  }, []);
-  useEffect(() => {
-    void load();
-    const unlisten = events.meetingChanged.listen(() => void load());
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, [load]);
-  return (
-    <SettingsGroup title={t("meetings.voices.title")}>
-      <div className="px-4 py-3 space-y-2">
-        <p className="text-sm text-ink-3">{t("meetings.voices.description")}</p>
-        {names.length === 0 && (
-          <p className="text-sm text-ink-3">{t("meetings.voices.empty")}</p>
-        )}
-        <div className="flex flex-wrap gap-2">
-          {names.map((n) => (
-            <span
-              key={n}
-              className="flex items-center gap-1 text-sm px-2 py-0.5 rounded-full border border-line"
-            >
-              {n}
-              <button
-                type="button"
-                title={t("meetings.voices.forget")}
-                onClick={() =>
-                  void commands.deleteVoiceProfile(n).then(() => load())
-                }
-              >
-                <Trash2 width={12} height={12} />
-              </button>
-            </span>
-          ))}
-        </div>
-      </div>
-    </SettingsGroup>
-  );
-};
-
 /** One line of status under a meeting. */
 const StatusLine: React.FC<{ record: MeetingRecord }> = ({ record }) => {
   const { t } = useTranslation();
   const s = record.status;
+  // A correction in several meetings: their summaries follow together.
+  const updating = useMeetingStore(
+    (st) => st.meetings.filter((m) => m.summary_updating).length,
+  );
   if (s.kind === "recording") {
     return (
-      <span className="flex items-center gap-2 text-sm text-red-500">
+      <span className="flex items-center gap-2 text-sm text-error">
         <span className="inline-block h-2 w-2 rounded-full bg-red-500 animate-pulse" />
         {t("meetings.recording")}
       </span>
@@ -362,9 +281,23 @@ const StatusLine: React.FC<{ record: MeetingRecord }> = ({ record }) => {
       </span>
     );
   }
+  if (s.kind === "done" && record.summary_updating) {
+    // A speaker was named again: the summary follows in the background.
+    return (
+      <span
+        data-summary-updating
+        className="flex items-center gap-2 text-sm text-ink-3"
+      >
+        <Loader2 width={14} height={14} className="animate-spin" />
+        {updating > 1
+          ? t("meetings.summariesUpdating", { count: updating })
+          : t("meetings.summaryUpdating")}
+      </span>
+    );
+  }
   if (s.kind === "failed") {
     return (
-      <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-amber-600 select-text">
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-warning select-text">
         <AlertTriangle width={14} height={14} className="shrink-0" />
         {s.error}
         {!record.audio_deleted && (
@@ -377,23 +310,84 @@ const StatusLine: React.FC<{ record: MeetingRecord }> = ({ record }) => {
 };
 
 /** A small "Try again" link after a problem's sentence. */
-const TryAgain: React.FC<{ onClick: () => void }> = ({ onClick }) => {
+const TryAgain: React.FC<{ onClick: () => void; label?: string }> = ({
+  onClick,
+  label,
+}) => {
   const { t } = useTranslation();
   return (
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex items-center gap-1 text-xs font-medium text-logo-primary hover:underline"
+      className="inline-flex items-center gap-1 text-xs font-medium text-accent-ink hover:underline"
     >
       <RotateCcw width={12} height={12} />
-      {t("meetings.tryAgain")}
+      {label ?? t("meetings.tryAgain")}
     </button>
   );
 };
 
+/** Why a waiting summary hasn't come yet, asked again every 10 s while
+ * the card shows it (`summary_wait`). */
+const useSummaryWait = (waiting: boolean): SummaryWait | null => {
+  const [wait, setWait] = useState<SummaryWait | null>(null);
+  useEffect(() => {
+    if (!waiting) return;
+    let live = true;
+    const ask = () =>
+      commands
+        .summaryWait()
+        .then((w) => live && setWait(w))
+        .catch(() => {});
+    ask();
+    const timer = setInterval(ask, 10_000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [waiting]);
+  return waiting ? wait : null;
+};
+
+/** The waiting summary's line, saying what it waits for (first-impression,
+ * 3.12.2026: a first meeting's summary waited 30 min for free memory with
+ * only "follows once the language model is ready"). */
+const waitLine = (
+  t: ReturnType<typeof useTranslation>["t"],
+  lang: string,
+  wait: SummaryWait | null,
+  fallback: string,
+) => {
+  if (wait?.reason === "memory")
+    return wait.needed_bytes > 0 && wait.free_bytes > 0
+      ? t("meetings.summaryWait.memory", {
+          needed: gigabytes(wait.needed_bytes, lang),
+          free: gigabytes(wait.free_bytes, lang),
+        })
+      : t("meetings.summaryWait.memoryUnknown");
+  if (wait?.reason === "model" && wait.state === "model_missing")
+    return t("meetings.summaryWait.downloading");
+  return fallback;
+};
+
 /** The problems a done meeting had, one short sentence each. A missing
- * summary is the last line and gets a "Try again". */
+ * summary is the last line and gets a "Try again"; one that waits says
+ * what for, and offers the person's signed-in Claude Code or Codex. */
 const Warnings: React.FC<{ record: MeetingRecord }> = ({ record }) => {
+  const { t, i18n } = useTranslation();
+  const done = record.status.kind === "done";
+  const waiting = done && record.summary_missing === "waiting";
+  const wait = useSummaryWait(waiting);
+  const { settings } = useSettings();
+  const { found } = useFoundClis(waiting);
+  const usesCli = isCli(settings?.meetings?.llm_provider ?? "");
+  // Claude Code or Codex only: `summarize_meeting_with` takes those two.
+  const cli =
+    waiting && !usesCli
+      ? // Only measured models are offered (Copilot Auto has no score yet).
+        (found?.find((c) => c.logged_in && c.provider === "claude_cli") ??
+        found?.find((c) => c.logged_in && c.provider === "codex_cli"))
+      : undefined;
   if (record.warnings.length === 0) return null;
   const last = record.warnings.length - 1;
   return (
@@ -401,16 +395,31 @@ const Warnings: React.FC<{ record: MeetingRecord }> = ({ record }) => {
       {record.warnings.map((w, i) => (
         <div
           key={w}
-          className="flex flex-wrap items-center gap-x-2 text-xs text-amber-600 select-text"
+          className="flex flex-wrap items-center gap-x-2 text-xs text-warning select-text"
         >
-          {w}
-          {i === last &&
-            record.summary_missing &&
-            record.status.kind === "done" && (
-              <TryAgain
-                onClick={() => void commands.summarizeMeeting(record.id)}
-              />
-            )}
+          {i === last && waiting ? waitLine(t, i18n.language, wait, w) : w}
+          {record.warning_fixes?.[w] && (
+            <FixButton fix={record.warning_fixes[w]!} />
+          )}
+          {i === last && record.summary_missing && done && (
+            <TryAgain
+              label={waiting ? t("meetings.summaryWait.tryNow") : undefined}
+              onClick={() => void commands.summarizeMeeting(record.id)}
+            />
+          )}
+          {i === last && cli && (
+            <button
+              type="button"
+              onClick={() =>
+                void commands.summarizeMeetingWith(record.id, cli.provider)
+              }
+              className="inline-flex items-center gap-1 text-xs font-medium text-accent-ink hover:underline"
+            >
+              {t("meetings.summaryWait.withCli", {
+                name: CLI_INFO[cli.provider]?.name ?? cli.provider,
+              })}
+            </button>
+          )}
         </div>
       ))}
     </div>
@@ -442,6 +451,50 @@ const ModelSetting: React.FC<{ meetingSettings: MeetingSettingsType }> = ({
   );
 };
 
+const VIDEO_RETENTION_CHOICES = [7, 30, 90, 365, 0] as const;
+
+const KeepVideoSetting: React.FC<{
+  days: number;
+  onChange: (days: number) => void;
+}> = ({ days, onChange }) => {
+  const { t } = useTranslation();
+  const labelFor = (d: number) => {
+    if (d === 0) return t("meetings.settings.keepVideoForever");
+    if (d === 365) return t("meetings.settings.keepVideoYear");
+    return t("meetings.settings.keepVideoDays", { count: d });
+  };
+  const options = VIDEO_RETENTION_CHOICES.map((d) => ({
+    value: String(d),
+    label: labelFor(d),
+  }));
+  if (
+    !VIDEO_RETENTION_CHOICES.includes(
+      days as (typeof VIDEO_RETENTION_CHOICES)[number],
+    )
+  ) {
+    options.unshift({
+      value: String(days),
+      label: labelFor(days),
+    });
+  }
+  return (
+    <SettingContainer
+      title={t("meetings.settings.keepVideo")}
+      description={t("meetings.settings.keepVideoDescription")}
+      grouped
+    >
+      <div data-keep-video-days={days}>
+        <Dropdown
+          className="min-w-40"
+          selectedValue={String(days)}
+          options={options}
+          onSelect={(v) => onChange(Number(v))}
+        />
+      </div>
+    </SettingContainer>
+  );
+};
+
 /** Everything that can be set for meetings; kept apart from the list. */
 const MeetingSettingsView: React.FC<{
   meetingSettings: MeetingSettingsType;
@@ -449,6 +502,9 @@ const MeetingSettingsView: React.FC<{
   onBack: () => void;
 }> = ({ meetingSettings, save, onBack }) => {
   const { t } = useTranslation();
+  // The call chat and the names from the call need the Mac's Accessibility;
+  // Windows has neither yet. Screen videos are on both.
+  const onMac = useOsType() === "macos";
   const notesDir = meetingSettings.notes_dir || "~/Documents/Sokki";
   const chooseFolder = async () => {
     const dir = await openDialog({ directory: true, multiple: false });
@@ -467,6 +523,10 @@ const MeetingSettingsView: React.FC<{
           <ArrowLeft width={14} height={14} />
           {t("meetings.back")}
         </Button>
+
+        <RecordingStart meetingSettings={meetingSettings} save={save} />
+
+        <CalendarSources />
 
         <SettingsGroup title={t("meetings.settings.notesTitle")}>
           <SettingContainer
@@ -503,20 +563,33 @@ const MeetingSettingsView: React.FC<{
               onSave={(v) => void save({ user_name: v.trim() || "Ich" })}
             />
           </SettingContainer>
+          <KeepVideoSetting
+            days={meetingSettings.keep_video_days ?? 90}
+            onChange={(keep_video_days) => void save({ keep_video_days })}
+          />
+          {onMac && (
+            <>
+              <ChatNoticeSetting
+                meetingSettings={meetingSettings}
+                save={save}
+              />
+              <ToggleSwitch
+                checked={meetingSettings.call_names_enabled}
+                onChange={(v) => void save({ call_names_enabled: v })}
+                label={t("meetings.settings.callNames")}
+                description={t("meetings.settings.callNamesDescription")}
+                grouped
+              />
+            </>
+          )}
           <ToggleSwitch
-            checked={meetingSettings.detection_enabled}
-            onChange={(v) => void save({ detection_enabled: v })}
-            label={t("meetings.settings.detection")}
-            description={t("meetings.settings.detectionDescription")}
+            checked={meetingSettings.silence_hint_enabled}
+            onChange={(v) => void save({ silence_hint_enabled: v })}
+            label={t("meetings.settings.silenceHint")}
+            description={t("meetings.settings.silenceHintDescription")}
             grouped
           />
-          <ToggleSwitch
-            checked={meetingSettings.chat_notice_enabled}
-            onChange={(v) => void save({ chat_notice_enabled: v })}
-            label={t("meetings.settings.chatNotice")}
-            description={t("meetings.settings.chatNoticeDescription")}
-            grouped
-          />
+          <SlackHuddles meetingSettings={meetingSettings} save={save} />
           <SokkiLine meetingSettings={meetingSettings} save={save} />
         </SettingsGroup>
 
@@ -530,8 +603,6 @@ const MeetingSettingsView: React.FC<{
         <MailSettings meetingSettings={meetingSettings} save={save} />
 
         <PhoneLink meetingSettings={meetingSettings} save={save} />
-
-        <VoiceProfiles />
       </div>
     </div>
   );
@@ -556,6 +627,7 @@ function useShownTitle(record: MeetingRecord): string {
   const { t } = useTranslation();
   const dates = useFormatLocale();
   const place = usePlace(record);
+  if (record.note_only) return record.title || t("meetings.note.untitled");
   if (record.title && !isDateTitle(record.title)) return record.title;
   if (record.sample) return t("meetings.sample.title");
   const at = time(new Date(Date.parse(record.started_at)), dates);
@@ -626,7 +698,8 @@ const ListItem: React.FC<{
   selected: boolean;
   userName: string;
   onSelect: () => void;
-}> = ({ record, selected, userName, onSelect }) => {
+  onMenu: (x: number, y: number) => void;
+}> = ({ record, selected, userName, onSelect, onMenu }) => {
   const { t, i18n } = useTranslation();
   const dates = useFormatLocale();
   const at = new Date(Date.parse(record.started_at));
@@ -635,18 +708,43 @@ const ListItem: React.FC<{
   const shown = useShownTitle(record);
   const meta = rec
     ? [t("meetings.recording"), place].filter(Boolean).join(" · ")
-    : [time(at, dates), place, minutes(record.duration_s, i18n.language)]
-        .filter(Boolean)
-        .join(" · ");
-  const guess =
-    !record.title || isDateTitle(record.title) || record.title_provisional;
+    : record.note_only
+      ? [time(at, dates), t("meetings.note.kind")].join(" · ")
+      : [time(at, dates), place, minutes(record.duration_s, i18n.language)]
+          .filter(Boolean)
+          .join(" · ");
+  const guess = record.note_only
+    ? !record.title
+    : !record.title || isDateTitle(record.title) || record.title_provisional;
+  // A pen for a typed note, a microphone for a meeting (design C).
+  const Kind = record.note_only ? Pencil : Mic;
   return (
     <button
       type="button"
       aria-current={selected ? "true" : undefined}
       onClick={onSelect}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onMenu(e.clientX, e.clientY);
+      }}
+      onKeyDown={(e) => {
+        // The keyboard's way to the same menu.
+        if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+          e.preventDefault();
+          const r = e.currentTarget.getBoundingClientRect();
+          onMenu(r.left + 24, r.bottom - 4);
+        }
+      }}
+      data-meeting-row={record.id}
+      data-kind={record.note_only ? "note" : "meeting"}
       className={`flex items-center gap-2 w-full px-2.5 py-2 rounded-lg text-start cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-logo-primary ${selected ? "bg-line" : "hover:bg-wash"}`}
     >
+      <Kind
+        width={14}
+        height={14}
+        aria-hidden="true"
+        className="shrink-0 self-start mt-[3px] text-ink-3"
+      />
       <span className="flex flex-col gap-px min-w-0 flex-1">
         <span
           className={`text-[13px] truncate ${guess ? "font-medium text-ink-2" : "font-semibold text-text"}`}
@@ -754,6 +852,17 @@ const Reader: React.FC<{
   const { t, i18n } = useTranslation();
   const dates = useFormatLocale();
   const { parts, error: noteError } = useMeetingNote(record);
+  // Still being processed: two columns as while recording (design B, Robin
+  // 16.12.2026): your notes and the summary's state left, the transcript
+  // right. Once the note is done, the page is the reader with its tabs.
+  // A summary added later (after a failed try, or once the model was
+  // ready) keeps the finished page: there is a note already.
+  const processing =
+    isProcessing(record) && !record.sample && !record.note_path;
+  const mailPreview = useMailPreview(
+    record,
+    (record.status.kind === "done" && !!record.mail_at) || processing,
+  );
   const [error, setError] = useState<string | null>(null);
   useEffect(() => setError(null), [record.id]);
   const at = new Date(Date.parse(record.started_at));
@@ -769,8 +878,11 @@ const Reader: React.FC<{
     .join(" · ");
   const shown = error ?? noteError;
 
+  if (record.note_only)
+    return <NoteReader record={record} title={title} onChanged={onChanged} />;
+
   return (
-    <div className="flex-1 min-w-0 flex flex-col">
+    <div className="flex-1 min-w-0 flex flex-col" data-meeting-page={record.id}>
       {rec ? (
         <div className="h-[52px] shrink-0" />
       ) : (
@@ -782,43 +894,319 @@ const Reader: React.FC<{
           onError={setError}
         />
       )}
-      <div className="flex-1 min-h-0 overflow-y-auto px-12 pt-1 pb-6">
-        <div className="max-w-[720px] flex flex-col gap-3">
-          {hints}
-          <div>
-            {record.sample && (
-              <div className="mb-2 flex">
-                <SampleTag />
+      <div className="flex-1 min-h-0 flex">
+        <div className="flex-1 min-w-0 overflow-y-auto px-12 pt-1 pb-6">
+          <div className="max-w-[720px] flex flex-col gap-3">
+            {hints}
+            <div>
+              {record.sample && (
+                <div className="mb-2 flex">
+                  <SampleTag />
+                </div>
+              )}
+              <Title record={record} title={title} onError={setError} />
+              <div className="mt-1 text-[13px] text-ink-3">{meta}</div>
+            </div>
+            {rec && record.sample && <LiveTranscript record={record} />}
+            <SpeakerChips record={record} title={title} onDone={onChanged} />
+            <MailLines record={record} preview={mailPreview} />
+            <MailChoiceLine record={record} preview={mailPreview} />
+            {processing && <SummaryPending record={record} />}
+            {!rec && !processing && <StatusLine record={record} />}
+            <Warnings record={record} />
+            {shown && <p className="text-xs text-error select-text">{shown}</p>}
+            {(rec || processing) && !record.sample && (
+              <div className="mt-3">
+                <NotesEditor record={record} autoFocus={rec} />
               </div>
             )}
-            <Title record={record} title={title} onError={setError} />
+            {parts && !processing && (
+              <NoteViews record={record} parts={parts} />
+            )}
+          </div>
+        </div>
+        {(rec || processing) && !record.sample && (
+          <div className="w-[300px] shrink-0 border-s border-line px-6 pt-1 pb-6 flex flex-col min-h-0">
+            {rec ? (
+              <LiveColumn record={record} />
+            ) : (
+              <EarlyColumn record={record} />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/** A note typed without a recording: the text, and "Aufnahme starten",
+ * which makes a meeting of it (design C · Ordner, Robin 2026-11-29). */
+const NoteReader: React.FC<{
+  record: MeetingRecord;
+  title: string;
+  onChanged: () => void;
+}> = ({ record, title, onChanged }) => {
+  const { t } = useTranslation();
+  const dates = useFormatLocale();
+  const recording = useMeetingStore((s) => s.recording);
+  const busy = useMeetingStore((s) => s.busy);
+  const startFromNote = useMeetingStore((s) => s.startFromNote);
+  const remove = useMeetingStore((s) => s.remove);
+  const [error, setError] = useState<string | null>(null);
+  const at = new Date(Date.parse(record.started_at));
+  const meta = [
+    readerWhen(at, new Date(), dates, (g) => t(`meetings.group.${g}`)),
+    t("meetings.note.kind"),
+  ].join(" · ");
+  return (
+    <div className="flex-1 min-w-0 flex flex-col" data-meeting-page={record.id}>
+      <div
+        data-note-toolbar
+        className="h-[52px] shrink-0 flex items-center justify-end gap-2 px-4"
+      >
+        {!recording && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void startFromNote(record.id)}
+            className="h-7 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-[10px] px-3 text-[13px] font-medium cursor-pointer disabled:opacity-60 focus:outline-none focus-visible:ring-1 focus-visible:ring-logo-primary bg-[color-mix(in_srgb,var(--vb-rec)_14%,transparent)] hover:bg-[color-mix(in_srgb,var(--vb-rec)_22%,transparent)]"
+            style={{ color: "var(--vb-rec)" }}
+          >
+            <Mic width={16} height={16} />
+            {t("meetings.note.startRecording")}
+          </button>
+        )}
+        <button
+          type="button"
+          title={t("meetings.delete")}
+          aria-label={t("meetings.delete")}
+          onClick={() => void remove(record.id)}
+          className="size-7 flex items-center justify-center rounded-lg text-ink-2 hover:bg-wash hover:text-text cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-logo-primary"
+        >
+          <Trash2 width={16} height={16} />
+        </button>
+      </div>
+      <div className="flex-1 min-h-0 overflow-y-auto px-12 pt-1 pb-6">
+        <div className="max-w-[720px] flex flex-col gap-3">
+          {/* Like Apple Notes: the first line is the title, shown once.
+              A title typed by hand gets its own heading. */}
+          <div>
+            {record.title_by_hand && (
+              <Title record={record} title={title} onError={setError} />
+            )}
             <div className="mt-1 text-[13px] text-ink-3">{meta}</div>
           </div>
-          {rec && record.sample && <LiveTranscript record={record} />}
-          <Speakers record={record} onDone={onChanged} />
-          {!rec && <StatusLine record={record} />}
-          <Warnings record={record} />
-          {shown && <p className="text-xs text-red-500 select-text">{shown}</p>}
-          {parts && (
-            <>
-              <h2 className="mt-3 text-[13px] font-semibold text-text">
-                {t("meetings.details.summary")}
-              </h2>
-              {parts.summary ? (
-                <SummaryView markdown={parts.summary} />
-              ) : (
-                <p className="text-[13px] text-ink-3">
-                  {t("meetings.details.noSummary")}
-                </p>
-              )}
-              <h2 className="mt-3 text-[13px] font-semibold text-text">
-                {t("meetings.details.transcript")}
-              </h2>
-              <TranscriptView text={parts.transcript} />
-            </>
-          )}
+          {error && <p className="text-xs text-error select-text">{error}</p>}
+          <NotesEditor
+            record={record}
+            autoFocus
+            minRows={4}
+            placeholder={t("meetings.note.placeholder")}
+          />
+          <p className="text-[12.5px] text-ink-3">{t("meetings.note.hint")}</p>
         </div>
       </div>
+    </div>
+  );
+};
+
+/** A finished meeting: Notizen | Kombiniert | AI-Zusammenfassung |
+ * Transkript. Opens what the person chose last; "Kombiniert" when they
+ * typed notes and haven't chosen yet. */
+const NoteViews: React.FC<{
+  record: MeetingRecord;
+  parts: MeetingNoteParts;
+}> = ({ record, parts }) => {
+  const { t } = useTranslation();
+  const title = useShownTitle(record);
+  const combined = parts.combined ?? "";
+  const hasNotes = combined.trim() !== "";
+  const run = useMeetingRun(record.id);
+  const views: NoteView[] = hasNotes
+    ? ["notes", "combined", "summary", "transcript"]
+    : ["notes", "summary", "transcript"];
+  const pick = (): NoteView => {
+    const r = rememberedView();
+    if (r && views.includes(r) && (hasNotes || r !== "notes")) return r;
+    return hasNotes ? "combined" : "summary";
+  };
+  const [view, setView] = useState<NoteView>(pick);
+  /** Transcript lines a summary point jumped to, highlighted there. */
+  const [focus, setFocus] = useState<number[] | null>(null);
+  // The lines the speaker card points at (design B, Robin 16 Dec 2026).
+  const mark = useSpeakerMark((s) =>
+    s.mark?.meetingId === record.id ? s.mark : null,
+  );
+  const guessed = useSpeakerMark((s) => s.guessed[record.id]);
+  useEffect(() => {
+    setView(pick());
+    setFocus(null);
+  }, [record.id, hasNotes]);
+  // A search result opened this meeting at a moment (the transcript
+  // there), or at its own notes or summary.
+  const jump = useMeetingStore((s) => s.jump);
+  useEffect(() => {
+    if (!jump || jump.id !== record.id) return;
+    const to = jump.view ?? "transcript";
+    const line =
+      jump.startMs === null || to !== "transcript"
+        ? null
+        : lineAt(parts.transcript, jump.startMs / 1000);
+    setFocus(line === null ? null : [line]);
+    setView(to);
+    useMeetingStore.getState().clearJump();
+  }, [jump, record.id, parts.transcript]);
+  const focusLine =
+    focus?.length &&
+    parseTranscriptLine(parts.transcript.split("\n")[Math.min(...focus)] ?? "");
+  const cites = {
+    meetingId: record.id,
+    cites: parts.cites ?? [],
+    transcript: parts.transcript,
+    audio: !record.audio_deleted,
+    onJump: (lines: number[]) => {
+      // Not remembered: the next meeting opens where the person left it.
+      setFocus(lines);
+      setView("transcript");
+    },
+  };
+  return (
+    <div className="mt-3 flex flex-col gap-4">
+      {/* What the agent prepared, over every view (Robin 17.12.2026, 4A). */}
+      {run && <MeetingWorkflows meetingId={record.id} run={run} />}
+      <ViewSwitch
+        value={view}
+        views={views}
+        onChange={(v) => {
+          setView(v);
+          setFocus(null);
+          rememberView(v);
+        }}
+      />
+      {view === "notes" && <NotesEditor record={record} minRows={4} />}
+      {view === "combined" && <CombinedView markdown={combined} />}
+      <FixWordLayer meetingId={record.id} transcript={parts.transcript}>
+        {view === "summary" &&
+          (parts.summary ? (
+            <div data-fix-part="summary">
+              <SummaryView
+                markdown={parts.summary}
+                cites={cites}
+                stale={
+                  record.summary_redo === "running" || !!record.summary_updating
+                }
+                actions={
+                  !record.sample &&
+                  !record.summary_missing && (
+                    <SummaryActions record={record} title={title} />
+                  )
+                }
+              />
+              {!record.sample && <NameFixesLine record={record} />}
+              <NotesModelLine record={record} />
+            </div>
+          ) : (
+            <p className="text-[13px] text-ink-3">
+              {t("meetings.details.noSummary")}
+            </p>
+          ))}
+        {view === "transcript" && focusLine && !record.audio_deleted && (
+          <PlayFrom
+            className="self-start mb-4"
+            meetingId={record.id}
+            startS={stampSeconds(focusLine.stamp)}
+          />
+        )}
+        {view === "transcript" && (
+          <div data-fix-part="transcript">
+            <TranscriptView
+              text={parts.transcript}
+              focus={focus}
+              mark={mark}
+              guessed={guessed}
+            />
+          </div>
+        )}
+      </FixWordLayer>
+    </div>
+  );
+};
+
+/** A row's right-click menu, like Finder's: "Delete". A meeting that
+ * records or is processed can't go yet; the item says why. Deleting
+ * follows the "…" menu: no question, gone at once (Robin, 2026-12-01). */
+const RowMenu: React.FC<{
+  record: MeetingRecord | null;
+  x: number;
+  y: number;
+  onClose: () => void;
+}> = ({ record, x, y, onClose }) => {
+  const { t } = useTranslation();
+  const remove = useMeetingStore((s) => s.remove);
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: x, top: y });
+  usePressAway(true, ref, onClose);
+  useEffect(() => {
+    // Inside the window, as a native menu opens.
+    const el = ref.current;
+    if (el) {
+      const r = el.getBoundingClientRect();
+      setPos({
+        left: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)),
+        top: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
+      });
+      el.querySelector<HTMLElement>("[role=menuitem]")?.focus();
+    }
+    const close = (e: Event) => {
+      if (e.type === "keydown" && (e as KeyboardEvent).key !== "Escape") return;
+      onClose();
+    };
+    window.addEventListener("keydown", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    document.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("keydown", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+      document.removeEventListener("scroll", close, true);
+    };
+  }, [x, y, onClose]);
+  if (!record) return null;
+  const block = deleteBlock(record);
+  return (
+    <div
+      ref={ref}
+      role="menu"
+      aria-label={t("meetings.rowMenu")}
+      onContextMenu={(e) => e.preventDefault()}
+      className="fixed z-50 w-56 rounded-xl border border-line bg-background p-1 shadow-lg"
+      style={pos}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        disabled={!!block}
+        aria-describedby={block ? "row-menu-why" : undefined}
+        onClick={() => {
+          onClose();
+          void remove(record.id).then((error) => {
+            if (error)
+              notify({ title: t("meetings.deleteFailed"), detail: error });
+          });
+        }}
+        className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-[13px] text-start text-error enabled:hover:bg-wash enabled:cursor-pointer disabled:text-ink-3 focus:outline-none focus-visible:bg-wash"
+      >
+        <Trash2 width={16} height={16} className="shrink-0 mt-px" />
+        <span className="flex flex-col gap-px">
+          {record.note_only ? t("meetings.note.delete") : t("meetings.delete")}
+          {block && (
+            <span id="row-menu-why" className="text-[12px] text-ink-3">
+              {t(`meetings.deleteBlocked.${block}`)}
+            </span>
+          )}
+        </span>
+      </button>
     </div>
   );
 };
@@ -835,9 +1223,46 @@ export const MeetingsSettings: React.FC = () => {
   const reload = useMeetingStore((s) => s.reload);
   const selectedId = useMeetingStore((s) => s.selectedId);
   const select = useMeetingStore((s) => s.select);
-  const [view, setView] = useState<"list" | "settings">("list");
+  const folder = useMeetingStore((s) => s.folder);
+  const [view, setView] = useState<"list" | "settings">(() =>
+    window.location.hash.includes(REMINDERS_ANCHOR) ||
+    window.location.hash.includes(CHAT_NOTICE_ANCHOR)
+      ? "settings"
+      : "list",
+  );
   const [llm, setLlm] = useState<LlmStatus | null>(null);
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(
+    null,
+  );
+  const closeMenu = useCallback(() => setMenu(null), []);
   const meetingSettings = settings?.meetings as MeetingSettingsType | undefined;
+  // Opening a meeting (a click on the recording pill) leaves the settings.
+  useEffect(() => {
+    const toList = () => setView("list");
+    window.addEventListener("sokki-open-meeting", toList);
+    return () => window.removeEventListener("sokki-open-meeting", toList);
+  }, []);
+  // A row's gear: the settings, at the reminder switch, or at the chat
+  // notice choice (the chat row; `detail` "chat").
+  useEffect(() => {
+    const toSetting = (e: Event) => {
+      const chat = (e as CustomEvent<string>).detail === "chat";
+      window.location.hash = chat ? CHAT_NOTICE_ANCHOR : REMINDERS_ANCHOR;
+      setView("settings");
+      window.setTimeout(
+        () =>
+          window.dispatchEvent(
+            new Event(
+              chat ? "sokki-focus-chat-notice" : "sokki-focus-reminders",
+            ),
+          ),
+        50,
+      );
+    };
+    window.addEventListener("sokki-open-meeting-settings", toSetting);
+    return () =>
+      window.removeEventListener("sokki-open-meeting-settings", toSetting);
+  }, []);
 
   useEffect(() => {
     if (view !== "list") return;
@@ -875,12 +1300,7 @@ export const MeetingsSettings: React.FC = () => {
 
   const now = new Date();
   // A running meeting first, then newest first.
-  const ordered = [...meetings].sort(
-    (a, b) =>
-      Number(b.status.kind === "recording") -
-        Number(a.status.kind === "recording") ||
-      Date.parse(b.started_at) - Date.parse(a.started_at),
-  );
+  const ordered = listOrder(meetings, folder);
   const selected =
     ordered.find((m) => m.id === selectedId) ?? ordered[0] ?? null;
   // One group per day, its header with the date (Robin, 2026-11-25).
@@ -897,7 +1317,7 @@ export const MeetingsSettings: React.FC = () => {
   const hints = (
     <>
       {needsSetup === "not_running" && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-amber-600">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-warning">
           <AlertTriangle width={14} height={14} className="shrink-0" />
           {t("meetings.lm.notRunning")}
           <Button
@@ -913,7 +1333,7 @@ export const MeetingsSettings: React.FC = () => {
         <button
           type="button"
           onClick={openLanguageModels}
-          className="flex items-center gap-2 text-sm text-amber-600 text-start"
+          className="flex items-center gap-2 text-sm text-warning text-start"
         >
           <AlertTriangle width={14} height={14} className="shrink-0" />
           {t("meetings.setupHint")}
@@ -930,8 +1350,9 @@ export const MeetingsSettings: React.FC = () => {
       >
         <div className="h-[52px] shrink-0 flex items-center justify-between ps-4 pe-3">
           <h1 className="font-display text-[17px] font-[650]">
-            {t("meetings.title")}
+            {t(`meetings.folder.${folder}`)}
           </h1>
+          <div className="flex-1" />
           <button
             type="button"
             onClick={() => setView("settings")}
@@ -945,7 +1366,9 @@ export const MeetingsSettings: React.FC = () => {
         <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3">
           {loaded && ordered.length === 0 && (
             <p className="px-2 py-3 text-[13px] text-ink-3">
-              {t("meetings.empty")}
+              {folder === "notes"
+                ? t("meetings.note.emptyNotes")
+                : t("meetings.empty")}
             </p>
           )}
           {groups.map(({ day, items, header }) => (
@@ -960,12 +1383,22 @@ export const MeetingsSettings: React.FC = () => {
                   userName={meetingSettings.user_name}
                   selected={selected?.id === m.id}
                   onSelect={() => select(m.id)}
+                  onMenu={(x, y) => setMenu({ id: m.id, x, y })}
                 />
               ))}
             </section>
           ))}
         </div>
       </div>
+      {menu && (
+        <RowMenu
+          key={`menu-${menu.id}`}
+          record={meetings.find((m) => m.id === menu.id) ?? null}
+          x={menu.x}
+          y={menu.y}
+          onClose={closeMenu}
+        />
+      )}
       {selected ? (
         <Reader
           key={selected.id}
@@ -976,7 +1409,7 @@ export const MeetingsSettings: React.FC = () => {
       ) : (
         <div className="flex-1 min-w-0 overflow-y-auto px-12 pt-[52px] pb-6 flex flex-col gap-4">
           {/* The card says what the sample needs, setup hints included. */}
-          {loaded && (
+          {loaded && folder !== "notes" && (
             <SampleCard
               llmReady={llm?.state === "ready"}
               onSetUp={openLanguageModels}

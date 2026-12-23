@@ -3,12 +3,19 @@ import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { save } from "@tauri-apps/plugin-dialog";
 import { commands, type Milestone } from "@/bindings";
+import { useCardStore } from "@/stores/cardStore";
 
-/** Where "Chip in tokens" leads; sokki.org/sponsor/ forwards to GitHub Sponsors. */
+/**
+ * Where "Donate tokens" leads: sokki.org/sponsor/, with the supporter
+ * licences (Paddle). `?s=stats` tags the visit so the counter tells the card's clicks
+ * from the sidebar's (`?s=sidebar`).
+ */
 const SPONSOR_URL = "https://sokki.org/sponsor/?s=stats";
 
 /**
- * Off until GitHub Sponsors is approved and sokki.org/sponsor/ leads there.
+ * Off until the supporter checkout works: Paddle's client token in
+ * sokki.org/sponsor/'s `data-paddle-token`. Supporters never see the card
+ * (`milestones::due`).
  * While off, the card never shows, so no milestone is marked as shown and
  * users who pass 100 hours meanwhile still see it once it's on.
  */
@@ -73,6 +80,12 @@ export const MilestoneCard: React.FC = () => {
   const [milestone, setMilestone] = useState<Milestone | null>(null);
   const [picture, setPicture] = useState("");
   const [saved, setSaved] = useState(false);
+  const setShown = useCardStore((s) => s.setShown);
+  const visible = !!milestone && !!picture;
+  useEffect(() => {
+    setShown("milestone", visible);
+    return () => setShown("milestone", false);
+  }, [visible, setShown]);
 
   useEffect(() => {
     void commands.getMilestone().then((r) => {

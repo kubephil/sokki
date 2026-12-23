@@ -2,8 +2,8 @@ import { test, expect, type Page } from "@playwright/test";
 
 /**
  * The first meeting note without hunting for Models → Language model:
- * setup's summary-model screen, and the sample meeting on an empty
- * Meetings page. A browser with a fake app behind it (every Tauri call
+ * the sample meeting on an empty Meetings page. A browser with a fake
+ * app behind it (every Tauri call
  * answers from the fixtures below); nothing starts Sokki, nothing opens on
  * screen. Screenshots land in test-results/meeting-setup/ (or $SHOT_DIR).
  *
@@ -31,11 +31,10 @@ type Scenario = {
   provider?: string;
   /** Gmail (`gmail_status`); left out, the command doesn't exist. */
   gmail?: { available: boolean; connected: string | null };
-  /** The mail before a meeting exists (pre-meeting-mail): Gmail sign-in
-   * also asks to see replies. Default true when `gmail` is set. */
-  replies?: boolean;
   /** The Mac's region locale, e.g. "en-DE". */
   locale?: string;
+  /** Claude Code / Codex found on this Mac (`find_llm_clis`). */
+  clis?: { provider: string; path: string; logged_in: boolean | null }[];
 };
 
 const SAMPLE_LINES = [
@@ -104,7 +103,8 @@ async function open(page: Page, s: Scenario) {
         detection_enabled: true,
         footer_enabled: true,
         phone_link_enabled: false,
-        chat_notice_enabled: false,
+        chat_notice: "never",
+        chat_notice_text: "",
         summary_enabled: !s.provider,
         llm_provider: s.provider ?? "builtin",
         cloud_model: "",
@@ -153,6 +153,7 @@ async function open(page: Page, s: Scenario) {
       const answers: Record<string, (a: any) => unknown> = {
         get_app_settings: () => settings,
         get_retired_models: () => [],
+        find_llm_clis: () => s.clis ?? [],
         set_meeting_settings: (a) => {
           Object.assign(meetingSettings, a.settings);
           return null;
@@ -191,9 +192,16 @@ async function open(page: Page, s: Scenario) {
               sample: true,
             },
           ];
+          // The second line's speaker is the live stream's guess.
           state.live = SAMPLE_LINES.slice(0, 2).map((text, i) => ({
             start_s: [0.6, 9.4][i],
             text,
+            speaker: {
+              id: `system:S${i + 1}`,
+              me: false,
+              number: i + 1,
+              sure: i === 0,
+            },
           }));
           return "sample";
         },
@@ -206,12 +214,6 @@ async function open(page: Page, s: Scenario) {
           ? {
               gmail_status: () => s.gmail,
               gmail_connect: () => "maya@example.com",
-              ...(s.replies !== false
-                ? {
-                    gmail_connect_for_meetings: () => "maya@example.com",
-                    premeeting_mail_status: () => "no_mailbox",
-                  }
-                : {}),
             }
           : {}),
         date_format_locale: () => s.locale ?? "en-US",
@@ -288,117 +290,8 @@ const called = (page: Page, cmd: string) =>
     cmd,
   );
 
-test.describe("setup: the summary model", () => {
-  test("a 16 GB Mac is offered the model with its size and memory, and setup goes on while it downloads", async ({
-    page,
-  }) => {
-    await open(page, { onboarding: { step: "summary" }, memory: 16 * GiB });
-    await expect(
-      page.getByRole("heading", { name: "Notes for your meetings" }),
-    ).toBeVisible();
-    await expect(
-      page.getByText("Needs about 6.4 GB. Your Mac has 16 GB."),
-    ).toBeVisible();
-    await expect(
-      page.getByText("About 3 minutes after you hang up"),
-    ).toBeVisible();
-    await expect(page.getByText("Qwen 3.5 9B")).toBeVisible();
-    await shot(page, "setup-summary-16gb");
-    await page.getByRole("button", { name: "Download 5.7 GB" }).click();
-    // The next screen, at once; the download runs in the background.
-    await expect(
-      page.getByRole("heading", { name: "Your data" }),
-    ).toBeVisible();
-    expect(await called(page, "pull_meeting_llm")).toHaveLength(1);
-    const saved = await called(page, "set_meeting_settings");
-    // Already the built-in model and on: nothing to change.
-    expect(saved).toHaveLength(0);
-    await page.getByRole("button", { name: "Back" }).click();
-    await expect(page.getByText("Downloads in the background")).toBeVisible();
-    await page.evaluate(() =>
-      (window as any).__emit("meeting-llm-pull", {
-        status: "downloading",
-        completed: 2.4e9,
-        total: 5_680_522_464,
-      }),
-    );
-    await expect(page.getByText("42% · 2.4 GB of 5.7 GB")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
-    await shot(page, "setup-summary-downloading");
-  });
-
-  test("a download picks the built-in model when another one was set", async ({
-    page,
-  }) => {
-    await open(page, { onboarding: { step: "summary" }, provider: "local" });
-    await page.getByRole("button", { name: "Download 5.7 GB" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Your data" }),
-    ).toBeVisible();
-    const saved = await called(page, "set_meeting_settings");
-    expect(saved.at(-1).args.settings).toMatchObject({
-      llm_provider: "builtin",
-      summary_enabled: true,
-    });
-  });
-
-  test("an 8 GB Mac is told plainly and pointed to Ollama or an own key", async ({
-    page,
-  }) => {
-    await open(page, { onboarding: { step: "summary" }, memory: 8 * GiB });
-    await expect(
-      page.getByText("Needs about 6.4 GB. Your Mac has 8 GB."),
-    ).toBeVisible();
-    await expect(
-      page.getByText(
-        "With 8 GB, that leaves too little for macOS and your apps. These work instead:",
-      ),
-    ).toBeVisible();
-    await expect(page.getByText("Ollama", { exact: true })).toBeVisible();
-    await expect(
-      page.getByText("Claude or GPT. The transcript goes to that provider."),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Download anyway" }),
-    ).toBeVisible();
-    await shot(page, "setup-summary-8gb");
-    await page.getByRole("button", { name: "Continue" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Your data" }),
-    ).toBeVisible();
-    expect(await called(page, "pull_meeting_llm")).toHaveLength(0);
-  });
-
-  test("a model already on this Mac just continues", async ({ page }) => {
-    await open(page, { onboarding: { step: "summary" }, builtin: "ready" });
-    await expect(page.getByText("On this Mac", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: /Download/ })).toHaveCount(0);
-  });
-
-  test("without Meetings, setup has no summary screen", async ({ page }) => {
-    await open(page, { onboarding: { step: "summary", meetings: false } });
-    await expect(page.locator("[data-onboarding]")).toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: "Notes for your meetings" }),
-    ).toHaveCount(0);
-  });
-
-  test("German, light", async ({ page }) => {
-    await open(page, {
-      lang: "de",
-      theme: "light",
-      onboarding: { step: "summary" },
-      memory: 16 * GiB,
-    });
-    await expect(
-      page.getByText("Braucht etwa 6,4 GB. Dein Mac hat 16 GB."),
-    ).toBeVisible();
-    await expect(
-      page.getByText("Etwa 3 Minuten nach dem Auflegen"),
-    ).toBeVisible();
-    await shot(page, "setup-summary-de-light");
-  });
-});
+// Setup's summary-model screen became part of "Your models" (3.12.2026):
+// tests/setup.spec.ts.
 
 test.describe("the sample meeting", () => {
   test("an empty Meetings page offers it; it plays with a live transcript, then shows the note", async ({
@@ -416,6 +309,13 @@ test.describe("the sample meeting", () => {
     expect(await called(page, "start_sample_meeting")).toHaveLength(1);
     await expect(page.getByText(/Sample call · 0:4\d of 2:00/)).toBeVisible();
     await expect(page.getByText(SAMPLE_LINES[1])).toBeVisible();
+    // Each line says who spoke, as in a real meeting's live column.
+    await expect(page.locator("[data-live-speaker=sure]")).toHaveText(
+      "Speaker 1:",
+    );
+    await expect(page.locator("[data-live-speaker=guess]")).toHaveText(
+      "Speaker 2:",
+    );
     await expect(
       page.getByText("SAMPLE", { exact: false }).first(),
     ).toBeVisible();
@@ -470,19 +370,23 @@ test.describe("the sample meeting", () => {
     ).toBeVisible();
   });
 
-  test("while the summary model downloads, the sample waits for it", async ({
+  test("while the summary model downloads, the sample plays; its summary follows", async ({
     page,
   }) => {
+    // Robin, 3.12.2026: the call and its transcript are the introduction;
+    // the summary isn't part of it until the model is in.
     await open(page, {
       llm: "model_missing",
-      download: { completed: 1.7e9, total: 5_680_522_464 },
+      download: { completed: 1.7e9, total: 5_075_824_832 },
     });
     await expect(
-      page.getByText("Ready once the summary model is in · 29% of 5.7 GB"),
+      page.getByText(
+        "The summary follows once the summary model is in · 33% of 5.1 GB",
+      ),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Play sample meeting" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
     await shot(page, "sample-waiting");
   });
 
@@ -490,7 +394,7 @@ test.describe("the sample meeting", () => {
     page,
   }) => {
     await open(page, { llm: "model_missing" });
-    await page.getByRole("button", { name: "Download 5.7 GB" }).click();
+    await page.getByRole("button", { name: "Download 5.1 GB" }).click();
     expect(await called(page, "pull_meeting_llm")).toHaveLength(1);
   });
 });
@@ -501,7 +405,7 @@ test.describe("setup: Gmail with Meetings", () => {
       () => JSON.parse(localStorage.getItem("sokki.onboarding") ?? "{}").step,
     );
 
-  test("Permissions offers Gmail as an optional fifth row", async ({
+  test("Permissions offers Screen recording and Gmail as optional rows", async ({
     page,
   }) => {
     await open(page, {
@@ -510,31 +414,26 @@ test.describe("setup: Gmail with Meetings", () => {
       locale: "en-DE",
     });
     await expect(page.locator("b", { hasText: /^Gmail/ })).toBeVisible();
-    await expect(page.getByText("Optional", { exact: true })).toBeVisible();
+    await expect(
+      page.locator("b", { hasText: /^Screen recording/ }),
+    ).toBeVisible();
+    await expect(page.getByText("Optional", { exact: true })).toHaveCount(2);
     await expect(page.getByRole("button", { name: "Connect" })).toBeEnabled();
+    // Five rows still fit the window, Continue included.
+    const cont = await page
+      .getByRole("button", { name: "Continue" })
+      .boundingBox();
+    expect(cont!.y + cont!.height).toBeLessThanOrEqual(
+      page.viewportSize()!.height,
+    );
     await shot(page, "setup-permissions-gmail");
   });
 
-  test("in Germany, going on without Gmail shows the § 201 notice first", async ({
+  test("going on without Gmail goes straight on, also in Germany", async ({
     page,
   }) => {
-    await open(page, {
-      onboarding: { step: "permissions" },
-      gmail: { available: true, connected: null },
-      locale: "en-DE",
-    });
-    await page.getByRole("button", { name: "Continue" }).click();
-    await expect(
-      page.getByText(
-        "In Germany you may not record anyone without their consent (§ 201 StGB).",
-      ),
-    ).toBeVisible();
-    await shot(page, "setup-consent-notice");
-    await page.getByRole("button", { name: "Continue without" }).click();
-    await expect.poll(() => step(page)).toBe("model");
-  });
-
-  test("German notice, and connecting from it goes on", async ({ page }) => {
+    // The § 201 notice promised a mail before the meeting, which Robin
+    // dropped (2026-11-25): no notice any more.
     await open(page, {
       lang: "de",
       theme: "light",
@@ -543,30 +442,17 @@ test.describe("setup: Gmail with Meetings", () => {
       locale: "de-DE",
     });
     await expect(page.locator("b", { hasText: /^Gmail/ })).toBeVisible();
+    await expect(
+      page.getByText("Schickt allen nach dem Meeting die Notizen."),
+    ).toBeVisible();
     await shot(page, "setup-permissions-gmail-de");
     await page.getByRole("button", { name: "Weiter" }).click();
-    await expect(
-      page.getByText(
-        "In Deutschland darfst du niemanden ohne Einverständnis aufnehmen (§ 201 StGB).",
-      ),
-    ).toBeVisible();
-    await shot(page, "setup-consent-notice-de");
-    await page.getByRole("button", { name: "Gmail verbinden" }).click();
-    expect(await called(page, "gmail_connect_for_meetings")).toHaveLength(1);
-    await expect.poll(() => step(page)).toBe("model");
+    await expect(page.getByText(/§ 201/)).toHaveCount(0);
+    // Meetings on a Mac: the calendar step comes next (canvas "Einrichtung 4").
+    await expect.poll(() => step(page)).toBe("calendar");
   });
 
-  test("outside Germany, no notice", async ({ page }) => {
-    await open(page, {
-      onboarding: { step: "permissions" },
-      gmail: { available: true, connected: null },
-      locale: "en-US",
-    });
-    await page.getByRole("button", { name: "Continue" }).click();
-    await expect.poll(() => step(page)).toBe("model");
-  });
-
-  test("Gmail connected in the row: no notice", async ({ page }) => {
+  test("Gmail connected in the row, then on", async ({ page }) => {
     await open(page, {
       onboarding: { step: "permissions" },
       gmail: { available: true, connected: null },
@@ -575,7 +461,7 @@ test.describe("setup: Gmail with Meetings", () => {
     await page.getByRole("button", { name: "Connect" }).click();
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect.poll(() => step(page)).toBe("model");
+    await expect.poll(() => step(page)).toBe("calendar");
   });
 
   test("a build without Gmail has no Gmail row", async ({ page }) => {
@@ -589,13 +475,12 @@ test.describe("setup: Gmail with Meetings", () => {
     await expect(page.locator("b", { hasText: /^Gmail/ })).toHaveCount(0);
   });
 
-  test("without the mail before meetings: send-only sign-in, short notice", async ({
+  test("Gmail asks for sending only, with the short notice", async ({
     page,
   }) => {
     await open(page, {
       onboarding: { step: "permissions" },
       gmail: { available: true, connected: null },
-      replies: false,
       locale: "en-US",
     });
     await expect(
@@ -606,23 +491,6 @@ test.describe("setup: Gmail with Meetings", () => {
     await page.getByRole("button", { name: "Connect" }).click();
     await expect(page.getByText("Connected", { exact: true })).toBeVisible();
     expect(await called(page, "gmail_connect")).toHaveLength(1);
-    expect(await called(page, "gmail_connect_for_meetings")).toHaveLength(0);
-  });
-
-  test("with it: one sign-in that also sees replies, and the long notice", async ({
-    page,
-  }) => {
-    await open(page, {
-      onboarding: { step: "permissions" },
-      gmail: { available: true, connected: null },
-      locale: "en-US",
-    });
-    await expect(
-      page.getByText(/see the sender and subject of your emails/),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Connect" }).click();
-    await expect(page.getByText("Connected", { exact: true })).toBeVisible();
-    expect(await called(page, "gmail_connect_for_meetings")).toHaveLength(1);
-    expect(await called(page, "gmail_connect")).toHaveLength(0);
+    await expect(page.getByText(/sender and subject/)).toHaveCount(0);
   });
 });

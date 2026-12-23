@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useRef } from "react";
+import { hasMeetings } from "@/lib/platform";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { commands, type ChineseScript } from "@/bindings";
 import { useSettings } from "@/hooks/useSettings";
@@ -10,15 +11,18 @@ import {
   type Uses,
 } from "./onboardingStore";
 import { usePermissions } from "./usePermissions";
-import { useGmail, useMacRegion } from "./useGmail";
+import { useGmail } from "./useGmail";
 import type { ChineseScriptChoice } from "@/lib/utils/languageSuggestions";
 import { isChinese } from "@/lib/utils/languageSuggestions";
 import { Welcome } from "./screens/Welcome";
-import { Voice } from "./screens/Voice";
 import { Permissions } from "./screens/Permissions";
 import { Purpose } from "./screens/Purpose";
+import { Share, type ShareLevel } from "./screens/Share";
 import { Model } from "./screens/Model";
-import { Summary } from "./screens/Summary";
+import { ModelsStep } from "./screens/Models";
+import { Calendar } from "./screens/Calendar";
+import { AiProgramsStep } from "./screens/AiPrograms";
+import { canConnect, useAiPrograms } from "@/hooks/useAiPrograms";
 import { Demo } from "./screens/Demo";
 import { TryIt } from "./screens/TryIt";
 import { useOsType } from "@/hooks/useOsType";
@@ -34,8 +38,9 @@ interface OnboardingFlowProps {
   preview?: boolean;
   /** The screen a preview opens on. */
   previewStep?: OnboardingStep;
-  /** Called after the last screen, to show Settings. */
-  onComplete: () => void;
+  /** Called after the last screen, to show the main window, with what
+   * Sokki is for. */
+  onComplete: (uses: Uses) => void;
 }
 
 // The backend's chinese_script values for the script picked on Welcome.
@@ -59,15 +64,52 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const { settings, updateSetting } = useSettings();
   const permissions = usePermissions(preview);
   const gmail = useGmail(preview);
-  const region = useMacRegion(preview);
   // Gmail not yet connected at the first look: Permissions offers it, so
   // the screen stays in the flow even with every macOS permission given.
   const offerGmail = useRef<boolean | null>(null);
   if (offerGmail.current === null && gmail.loaded)
     offerGmail.current = gmail.available && !gmail.connected;
+  // The same for the AI programs: offered when one on this Mac isn't
+  // connected at the first look.
+  const ai = useAiPrograms();
+  const offerAi = useRef<boolean | null>(null);
+  const [aiOff, setAiOff] = useState<string[]>([]);
+  if (offerAi.current === null && ai.view)
+    offerAi.current = ai.view.programs.some(canConnect);
+  const aiPrograms = (ai.view?.programs ?? []).filter(
+    (p) => p.installed && p.state !== "taken" && p.state !== "unreadable",
+  );
   const osType = useOsType();
+  // Windows: the calendar step only when there is a calendar to connect
+  // (classic Outlook, or Google Calendar offered), decided before the
+  // first screen so the step count holds.
+  const [winCalendar, setWinCalendar] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (osType !== "windows") return;
+    void Promise.all([
+      commands
+        .meetingCalendarAccess(false)
+        .then(
+          (r) =>
+            r.status === "ok" &&
+            (r.data === "allowed" || r.data === "not_determined"),
+        )
+        .catch(() => false),
+      commands
+        .googleCalendarStatus()
+        .then((g) => !!g?.available)
+        .catch(() => false),
+    ]).then(([outlook, google]) => setWinCalendar(outlook || google));
+  }, [osType]);
   const models = useOnboardingModels(store.languages);
   const currentModel = useModelStore((s) => s.currentModel);
+  // "Sokki besser machen?" on the first screen: once, never in a preview,
+  // never for someone who already has a report choice on (optin.rs).
+  const [askOptin, setAskOptin] = useState(false);
+  useEffect(() => {
+    if (preview) return;
+    void commands.optinSetupDue().then(setAskOptin);
+  }, [preview]);
   const selectModel = useModelStore((s) => s.selectModel);
 
   // Once models load: start from an on-disk model if there is one, or flag a
@@ -139,23 +181,48 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   }, [preview]);
 
   if (!permissions.checked || !gmail.loaded) return null;
+  if (osType === "windows" && winCalendar === null) return null;
+  // Resuming on the AI programs waits for the look at them.
+  if (store.step === "ai" && !ai.view) return null;
 
-  // Sokki keeps first start short: what for, its permissions, the model,
-  // your data, then a practice round with the shortcut. The spoken
-  // languages come from the system (changeable under Models).
-  const uses: Uses = store.uses;
+  // Sokki keeps first start short: what for, its permissions, the calendar
+  // (Meetings), the models (speech, and with Meetings who writes the
+  // notes), then a practice round with the shortcut. The spoken languages
+  // come from the system (changeable under Models). "Your data" is only in
+  // Settings, and Screen Recording is asked by the first "Meeting with
+  // screen" (Robin, 30.11.: "This is a long onboarding").
+  // Windows has meetings, workflows and autocorrect too; Linux has
+  // dictation only (Omarchy records meetings through crates/sokki), so no
+  // "what for" screen there.
+  const mac = hasMeetings(osType);
+  const uses: Uses = mac
+    ? store.uses
+    : {
+        dictation: true,
+        meetings: false,
+        autocorrect: false,
+        workflows: false,
+      };
   const steps = STEP_ORDER.filter(
     (s) =>
       (s !== "permissions" ||
         permissions.neededFor(uses) ||
         (uses.meetings && osType === "macos" && !!offerGmail.current) ||
         store.welcomeBack) &&
-      (s === "purpose" ||
+      ((s === "purpose" && mac) ||
         s === "permissions" ||
         s === "model" ||
-        // The summary model is for meetings, which only macOS records.
-        (s === "summary" && uses.meetings && osType === "macos") ||
-        s === "voice" ||
+        // "Sokki besser machen?": once, never in a preview (optin.rs).
+        (s === "share" && askOptin) ||
+        // The reminder before a meeting reads the calendar.
+        (s === "calendar" &&
+          uses.meetings &&
+          (osType === "macos" || (osType === "windows" && !!winCalendar))) ||
+        // "Ask your AI about your meetings"; Settings has it for everyone.
+        (s === "ai" &&
+          uses.meetings &&
+          aiPrograms.length > 0 &&
+          (!!offerAi.current || store.step === "ai")) ||
         // The practice round is for the dictation shortcut.
         (uses.dictation && (s === "try" || s === "done"))),
   );
@@ -192,14 +259,51 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       await updateSetting("autostart_enabled", store.atLogin);
       await commands.completeOnboarding();
     }
-    onComplete();
+    onComplete(uses);
     // After Settings replaces the flow, so Welcome doesn't flash.
     if (!preview) clearOnboardingProgress();
   };
 
+  // With meetings the step also picks who writes the notes.
+  const notesToo = uses.meetings && hasMeetings(osType);
   const chooseModel = (id: string) => {
     startModel(id);
     onward();
+  };
+
+  /** What's unpicked is off (Robin, 3.12.2026: all picked at first). */
+  const applyUses = async (picked: Uses) => {
+    if ((settings?.autocorrect_enabled ?? true) !== picked.autocorrect) {
+      await updateSetting("autocorrect_enabled", picked.autocorrect);
+      await updateSetting("autocorrect_add_words", picked.autocorrect);
+    }
+    // "Aufgaben abarbeiten lassen" with the CLI found: Claude Code first.
+    // Without one it stays off; the Workflows page says what it needs.
+    // Only Claude Code and Codex run tasks (GitHub Copilot writes notes only).
+    const view = await commands.workflowsView();
+    if (view.status !== "ok" || !view.data) return;
+    const found = await commands.findLlmClis();
+    const clis = (found.status === "ok" ? found.data : null) ?? [];
+    const cli =
+      clis.find((c) => c.logged_in && c.provider === "claude_cli") ??
+      clis.find((c) => c.logged_in && c.provider === "codex_cli");
+    const agent = cli?.provider === "codex_cli" ? "codex" : "claude";
+    if (picked.workflows && cli && !view.data.tasks.on)
+      await commands.workflowsSetTasks(true, agent);
+    else if (!picked.workflows && view.data.tasks.on)
+      await commands.workflowsSetTasks(false, view.data.tasks.agent);
+  };
+
+  /** Setup's "Sokki besser machen?": every yes turns on error reports and
+   * usage (`optin.rs`, logged as from setup); "texts" also "Share my texts",
+   * "audio" that and "Also the sound of my dictations". Each switch only by
+   * this click, one at a time. */
+  const answerShare = async (level: ShareLevel) => {
+    await commands.optinSetupAnswer(level !== "none");
+    if (level === "texts" || level === "audio")
+      await commands.voiceDataSetChoice("texts", true);
+    if (level === "audio")
+      await commands.voiceDataSetChoice("dictation_audio", true);
   };
 
   const startModel = (id: string) => {
@@ -239,6 +343,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <Purpose
           progress={progress}
           gmail={osType === "macos" && !!offerGmail.current}
+          windows={osType === "windows"}
           onBack={progress.index > 0 ? back : undefined}
           onContinue={(picked) => {
             // Without Meetings, calls don't offer to record.
@@ -252,6 +357,18 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 ...meetings,
                 detection_enabled: picked.meetings,
               });
+            if (!preview) void applyUses(picked);
+            onward();
+          }}
+        />
+      );
+    case "share":
+      return (
+        <Share
+          progress={progress}
+          onBack={back}
+          onContinue={(level: ShareLevel) => {
+            if (!preview) void answerShare(level);
             onward();
           }}
         />
@@ -261,14 +378,24 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <Permissions
           permissions={permissions}
           gmail={gmail}
-          region={region}
           uses={uses}
           progress={progress}
           onBack={back}
           onContinue={next}
         />
       );
+    case "calendar":
+      return <Calendar progress={progress} onBack={back} onContinue={onward} />;
     case "model":
+      if (notesToo && store.returnTo !== "done")
+        return (
+          <ModelsStep
+            progress={progress}
+            models={models}
+            onBack={back}
+            onContinue={chooseModel}
+          />
+        );
       return (
         <Model
           progress={progress}
@@ -277,10 +404,18 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           onChoose={chooseModel}
         />
       );
-    case "summary":
-      return <Summary progress={progress} onBack={back} onContinue={onward} />;
-    case "voice":
-      return <Voice progress={progress} onBack={back} onContinue={next} />;
+    case "ai":
+      return (
+        <AiProgramsStep
+          progress={progress}
+          programs={aiPrograms}
+          off={aiOff}
+          setOff={setAiOff}
+          onWritten={() => void ai.load()}
+          onBack={back}
+          onContinue={onward}
+        />
+      );
     case "demo":
       return (
         <Demo
@@ -309,6 +444,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           }
           ready={modelReady}
           download={<DownloadStatus models={models} model={downloaded} />}
+          downloadFailed={downloadNow.state === "failed"}
+          onRetry={() => downloaded && startModel(downloaded.id)}
           onChangeModel={() => go("model")}
           onEdit={(to) => store.set({ step: to, returnTo: "done" })}
           onBack={() => moveScreens("out", back)}

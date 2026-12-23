@@ -1,0 +1,682 @@
+{
+  "about": "Which Playwright screenshot shows which board on the design canvas's page 'Sokki heute'. scripts/canvas_boards.py turns them into boards; see docs/design-canvas.md. Paths are relative to test-results/. A board missing here is drawn by hand and must be checked by eye.",
+  "boards": {
+    "Main.dc.html": {
+      "title": "Start: Meetings",
+      "caption": "Seitenleiste A (Robin 7.12.): oben Suchen, Meetings, Notizen, Aufgaben (seit 10.12.), Workflows, Coach; unten Einstellungen, Modelle, Wörterbuch. Sokki startet in Meetings.",
+      "shots": ["main-window/f6-start-dark.png"]
+    },
+    "F7-Nachricht-Fenster.dc.html": {
+      "title": "Wichtige Nachricht",
+      "shots": ["main-window/d-nachricht.png"]
+    },
+    "Modell-Angebot.dc.html": {
+      "title": "Neues Sprachmodell angeboten",
+      "shots": [
+        "main-window/d-modell-angebot.png",
+        "main-window/d-modell-laedt.png"
+      ]
+    },
+    "Feedback.dc.html": {
+      "title": "Feedback",
+      "caption": "Feedback über Spenden (Robin 14.12., Muster B): beschreiben → Sokki schaut nach, jeder Schritt sichtbar, geht im Hintergrund weiter → „Darf Sokki das senden?“ mit Bericht des lokalen Modells, jeder Zeile und dem Supporter-Abzeichen → Gesendet. Wünsche ohne Modell, mit Nutzung und Einrichtung.",
+      "shots": ["feedback/1-describe-de.png", "feedback/3-writing-de.png", "feedback/5-ask-de.png", "feedback/6-sent-de.png", "feedback/7-wish-en.png"]
+    },
+    "Stern-DE.dc.html": {
+      "title": "GitHub-Stern",
+      "shots": ["star-card/stern-dark-de.png"]
+    },
+    "Stern-EN.dc.html": {
+      "title": "Star on GitHub",
+      "shots": ["star-card/star-dark-en.png"]
+    },
+    "C1-Lesebereich.dc.html": {
+      "title": "Meetings",
+      "caption": "Meetings: je Tag eine Überschrift, Zeilen „10:00 · Zoom · 34 Min.“, Sprecher als Kreise; oben Transkript kopieren, Zusammenfassung kopieren, An alle senden. Darunter in der Seitenleiste „Notizen ⇧⌘N“, die Tür in den Notizraum",
+      "shots": ["canvas/C1-Lesebereich.png"]
+    },
+    "C2-Aufnahme.dc.html": {
+      "title": "Aufnahme läuft",
+      "shots": ["main-window/c2-aufnahme.png"]
+    },
+    "S-Kein-Ton.dc.html": {
+      "title": "Sokki hört nichts vom Call",
+      "shots": ["main-window/d1-kein-ton.png"]
+    },
+    "Beispiel-Meeting.dc.html": {
+      "title": "Beispiel-Meeting",
+      "shots": ["meeting-setup/sample-card.png"]
+    },
+    "Call-Fenster.dc.html": {
+      "title": "Call-Fenster",
+      "caption": "Zeile oben rechts, wenn eine Call-App das Mikro nimmt: „Sokki“ über „Call in Zoom“, „Aufnehmen ⌥M“ mit Bildschirm-Hälfte; Maus darauf: X („Nicht jetzt“), Balken steht (meeting-events.md)",
+      "shots": ["main-window/prompt-started-hover-de.png"]
+    },
+    "Call-beendet.dc.html": {
+      "title": "Call beendet",
+      "intro": "Zeile oben rechts wie die Erinnerung, sobald die Call-App das Mikro loslässt (≤ 0,5 s): „Sokki“ über „Call beendet“, „Endet in 4 s“ zählt herunter, der Balken läuft leer (steht, solange die Maus darauf liegt), dann stoppt Sokki. „Weiter aufnehmen“ lässt laufen, „Beenden“ stoppt sofort. Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "call-ended/de-4s.png",
+        "call-ended/de-2s.png",
+        "call-ended/de-kept.png"
+      ]
+    },
+    "Knoepfe-unter-der-Maus.dc.html": {
+      "title": "Knöpfe unter der Maus",
+      "intro": "Jede Zeile oben rechts: der Knopf unter der Maus wird heller, gedrückt dunkler (A „Aufhellen“, Robin 8.12.). Das Fenster wird nie aktiv, darum sagt die App der Seite, welcher Knopf unter der Maus ist. Von oben: Ruhe, Zahnrad, „Meet“, Bildschirm-Hälfte; Call: „Aufnehmen“; Chat: „Im Chat Bescheid geben“. Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "banner-hover/reminder-rest-de.png",
+        "banner-hover/reminder-reminder-gear-de.png",
+        "banner-hover/reminder-reminder-go-de.png",
+        "banner-hover/reminder-reminder-screen-de.png",
+        "banner-hover/started-reminder-go-de.png",
+        "banner-hover/chat-reminder-go-de.png"
+      ]
+    },
+    "Chat-Hinweis-Zeile.dc.html": {
+      "title": "Im Chat Bescheid geben",
+      "intro": "Bei jedem aufgenommenen Call in Zoom, Teams oder Meet, wenn „Jedes Mal fragen“ eingestellt ist (Standard ist „Nie“, Robin 7.12.): Zeile oben rechts, „Sokki“ über „Du nimmst auf“, ein Knopf „Im Chat Bescheid geben“ / „Post it to the chat“, ohne App-Namen (Robin 8.12.), das Zahnrad führt zur Auswahl in den Einstellungen. X oder 20 s ohne Klick: nichts wird gepostet; der Balken steht unter der Maus (Mitte). Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "chat-notice/row-de.png",
+        "chat-notice/row-de-hover.png",
+        "chat-notice/row-en.png"
+      ]
+    },
+    "Chat-Hinweis-Einstellungen.dc.html": {
+      "title": "Einstellungen › Meetings: Im Call-Chat mitteilen",
+      "intro": "„Jedes Mal fragen · Immer posten · Nie“ (Robins Wahl 6.12.2026; Standard „Nie“ seit 7.12.: „Wir wollen den User nicht direkt nerven“) und darunter der Satz, der in den Chat geht; man kann ihn ändern (7.12.). Ohne eigenen Satz steht Sokkis Satz da, der weder „du“ noch „Sie“ sagt. Oben die Liste offen, unten ein eigener Satz mit „Sokkis Satz wiederherstellen“.",
+      "shots": [
+        "chat-notice/settings-de-open.png",
+        "chat-notice/settings-de-own.png"
+      ]
+    },
+    "S-Keine-Sprache.dc.html": {
+      "title": "Meeting ohne Sprache",
+      "shots": ["main-window/d2-keine-sprache.png"]
+    },
+    "S-Sprecher.dc.html": {
+      "title": "Personen: aus der Karte nach Einstellungen › Personen",
+      "caption": "„Alle Personen“ unten in der Karte einer Person öffnet Einstellungen › Personen mit dieser Person; die Brotkrumen führen zurück ins Meeting (Leiste 1, Robin 8.12.)",
+      "intro": "Oben die Karte im Meeting, unten Einstellungen › Personen mit Lea gewählt. Erfundene Personen.",
+      "shots": ["canvas/S-Sprecher-Karte.png", "canvas/S-Sprecher.png"]
+    },
+    "S-Datenschutz.dc.html": {
+      "title": "Einstellungen › Datenschutz",
+      "caption": "Robin 10.12. (Entwurf 1): was Sokki von Meetings behält, für Business-Nutzer mit Kundengesprächen. Ton direkt nach der Notiz (Hörprobe je Sprecher 48 Std.), eigene Schnipsel 30 Tage, Nur meine Stimme merken, Video-Ton, Notizen-Mail.",
+      "shots": ["privacy/Datenschutz.png"]
+    },
+    "S-Deine-Daten.dc.html": {
+      "title": "Einstellungen › Deine Daten",
+      "caption": "Ordner zeigen, Meine Aufnahmen löschen (mit Rückfrage), Geteiltes löschen: früher die Seite „Deine Daten“, seit Leiste A (7.12.) eine Gruppe unter Teilen.",
+      "shots": ["main-window/s-deine-daten.png"]
+    },
+    "S-Sprecher-Tags.dc.html": {
+      "title": "Sprecher › Tags",
+      "caption": "Tags je Person: „extern“/„intern“ gestrichelt aus der E-Mail-Domain (Klick stellt um), eigene Tags blau mit ×, „+ Tag“; Filter über der Liste; nach einem neuen Tag einmal „Für alle von @domain?“ (nie bei Gmail & Co.)",
+      "intro": "Oben: Mara Lind mit Auto-Tag, eigenen Tags und Filter. Unten: Tom Akers bekommt „customer“, Sokki fragt einmal für die ganze Domain. Erfundene Personen und Domains.",
+      "shots": ["people-tags/sprecher-mara.png", "people-tags/domain-frage.png"]
+    },
+    "S-Sprecher-Tags-Meeting.dc.html": {
+      "title": "Sprecher-Karte im Meeting › Tags",
+      "caption": "Dieselbe Tag-Zeile in der Karte am Sprecher: Tag tippen, Vorschlag mit Zahl der Personen, Enter setzt; danach die Domain-Frage. Meetings erben die Tags ihrer Teilnehmer.",
+      "shots": ["people-tags/meeting-karte-domain.png"]
+    },
+    "S-Sprecher-im-Meeting.dc.html": {
+      "title": "Sprecher im Meeting: Vorschlag aus der Einladung",
+      "shots": ["speakers/huddle-vorschlag.png"]
+    },
+    "S-Kein-Sprecher.dc.html": {
+      "title": "Kein Sprecher",
+      "caption": "Sprecher-Karte: „Kein Sprecher ⌫“ für Echo oder Rauschen; danach eine Zeile mit Rückgängig",
+      "intro": "In der Karte eines Sprechers, unter den Personen; ⌫ im leeren Namensfeld macht dasselbe. Die Zeilen gehen aus dem Transkript, die Zusammenfassung bleibt.",
+      "shots": [
+        "speaker-flow/kein-sprecher-karte.png",
+        "speaker-flow/kein-sprecher-danach.png"
+      ],
+      "scale": 0.5
+    },
+    "S-Sprecher-jemand-anderes.dc.html": {
+      "title": "Sprecher: jemand anderes",
+      "shots": ["speakers/jemand-anderes.png"]
+    },
+    "S-Sprecher-Karte.dc.html": {
+      "title": "Sprecher-Karte: Hier erkannt",
+      "caption": "Ein Name, den Sokki erkannt hat und der auf keiner Liste steht, ist gepunktet unterstrichen; die Karte sagt wie („Stimme erkannt · nicht eingeladen“), „Stimmt“ macht ihn zum Namen des Nutzers. Zwei Wege: Sprecher bearbeiten (gilt überall) und Das war jemand anderes (nur hier). Design B, Robin 16.12.",
+      "shots": ["speaker-card/B1-karte.png"]
+    },
+    "S-Sprecher-bearbeiten.dc.html": {
+      "title": "Sprecher bearbeiten",
+      "caption": "Name, mehrere E-Mail-Adressen, Stimme merken, Mail: gilt für die Person in allen Meetings. Ein neuer Name benennt sie überall um. Was Sokki gespeichert hat, sagt „Gespeichert ✓“ am Feld (2 s); scheitert es, bleibt „Nicht gespeichert · Nochmal“ (Design A, Robin 17.12.).",
+      "shots": [
+        "speaker-card/B2-bearbeiten.png",
+        "speaker-card/B2-gespeichert.png",
+        "speaker-card/B2-nicht-gespeichert.png"
+      ],
+      "scale": 0.5
+    },
+    "S-Sprecher-anderer.dc.html": {
+      "title": "Das war jemand anderes",
+      "caption": "Anderen Sprecher wählen, nur in diesem Meeting: zuerst wer hier auch spricht, dann Eingeladene, alle Personen, eine neue; ganz unten „Kein Sprecher“ (Echo oder Rauschen, Robin 17.12.). Danach ein Chip, die Zeilen umbenannt, eine Zeile mit Rückgängig ⌘Z.",
+      "shots": [
+        "speaker-card/B3-anderer-sprecher.png",
+        "speaker-card/B3-kein-sprecher.png",
+        "speaker-card/B4-nur-hier.png"
+      ]
+    },
+    "S-Sprecher-auch-anderswo.dc.html": {
+      "title": "Dieselbe Stimme in anderen Meetings",
+      "caption": "Hat Sokki dieselbe Stimme anderswo genauso falsch benannt, bietet es die Korrektur dort an (je Meeting ein Haken, abspielbar). Ein Rückgängig für alle; die Zusammenfassungen ziehen im Hintergrund nach.",
+      "shots": ["speaker-card/B4-sofort.png", "speaker-card/B5-ueberall.png"]
+    },
+    "Stille-Wechseln.dc.html": {
+      "title": "Sokki hört keine Sprache vom Mikrofon",
+      "caption": "Aufnahme: „Sokki hört keine Sprache von „MacBook Pro-Mikrofon“. Richtiges Mikrofon?“ mit „Mikrofon wechseln“; die Wahl gilt sofort für den Rest des Meetings",
+      "shots": ["main-window/d3-mikrofon-wechseln.png"]
+    },
+    "Stille-Mikro-EN.dc.html": {
+      "title": "Sokki hears no speech",
+      "shots": ["main-window/d3-switch-microphone-en.png"]
+    },
+    "Notizen-Aufnahme.dc.html": {
+      "title": "Eigene Notizen neben dem Live-Text",
+      "volatile": "the recording starts at the real clock, so its title and times differ each run; scripts/ui-check.sh flags it only above 5 %",
+      "shots": ["own-notes/recording-de.png"]
+    },
+    "Live-Sprecher.dc.html": {
+      "title": "Sprecher im Live-Text",
+      "caption": "Jede Zeile mit ihrem Sprecher wie im Transkript (A, Robin 17.12.): geratene Namen gepunktet, bis ein Sprecher-Fenster sie bestätigt; ein geänderter Name leuchtet kurz auf",
+      "shots": [
+        "live-speakers/guessed-de.png",
+        "live-speakers/corrected-de.png"
+      ]
+    },
+    "Notizen-Kombiniert.dc.html": {
+      "title": "Nach dem Meeting: Kombiniert",
+      "shots": ["own-notes/combined-de.png"]
+    },
+    "Verarbeitung.dc.html": {
+      "title": "Während Sokki verarbeitet",
+      "caption": "Zwei Spalten wie beim Aufnehmen (B, Robin 16.12.): links Senden-Zeile, Schritt und Notizen, rechts erst der Live-Text, dann das Transkript mit Sprechern; fertig: die bekannten Tabs",
+      "shots": [
+        "processing-page/notes-de.png",
+        "processing-page/transcript-de.png",
+        "processing-page/held-de.png",
+        "processing-page/done-de.png"
+      ]
+    },
+    "Notizraum-Eingang.dc.html": {
+      "title": "Notizen ⇧⌘N in der Seitenleiste",
+      "caption": "Unter „Meetings“ die Zeile „Notizen ⇧⌘N“ (wie „Suchen ⌘K“): ein Klick, und Seitenleiste, Liste und Aufnahmeleiste gleiten weg (Eingang A, 2.12.)",
+      "shots": ["notes-space/eingang-de.png"]
+    },
+    "Notizraum.dc.html": {
+      "title": "Notizraum",
+      "caption": "Ordnerbaum und Text, sonst nichts; kein Hinweis auf Aufnahmen. Ein normaler Ordner mit .md-Dateien (auch ein Obsidian-Vault). Live-Vorschau, [[Links]] klickbar, Häkchen klickbar. Zurück: „‹ Sokki“, esc, ⇧⌘N (Notizraum A, 2.12.)",
+      "shots": ["notes-space/notizraum-de.png"]
+    },
+    "Notizraum-Suche.dc.html": {
+      "title": "⌘K im Notizraum",
+      "caption": "⌘K im Notizraum: erst Notizen nach Namen, dann Stellen im Text; ↩ öffnet die Notiz an der Stelle",
+      "shots": ["notes-space/suche-de.png"]
+    },
+    "Notizen-Rechtsklick.dc.html": {
+      "title": "Rechtsklick auf ein Meeting",
+      "caption": "Rechtsklick auf ein Meeting: „Meeting und Audio löschen“, sofort, wie im „…“-Menü; ist die Zeile offen, öffnet sich die darunter. Während Aufnahme oder Verarbeitung ausgegraut, mit Grund",
+      "shots": ["row-menu/menu-de.png"]
+    },
+    "S-Diktate.dc.html": {
+      "title": "Diktate (nach „Datei transkribieren“ oder einem Suchtreffer)",
+      "shots": ["main-window/a2-diktate-menue.png"],
+      "caption": "Diktate: nicht mehr in der Seitenleiste (Robin 30.11.); öffnet sich nur nach „Datei transkribieren“ (⌘O, Datei ablegen) oder beim Klick auf ein Diktat in der Suche"
+    },
+    "S-Suchen.dc.html": {
+      "title": "Suchen (⌘K): Treffer nach Meeting, Minute links, Filter hinter dem Regler",
+      "shots": ["search/suchen-de.png"],
+      "caption": "Suchen: ruhig, nur Text (Robin 2.12.: Version B, Filter versteckt); Klick öffnet das Transkript an der Minute"
+    },
+    "S-Woerterbuch.dc.html": {
+      "title": "Wörterbuch mit Abkürzungen",
+      "shots": ["abbreviations/1-page.png"]
+    },
+    "S-Woerterbuch-Gelernt.dc.html": {
+      "title": "Wörterbuch: gelernt und gehört als",
+      "caption": "Wörterbuch: „Gelernt aus deinem Schreiben“ und „Gehört als“ (erfundene Wörter)",
+      "shots": ["canvas/S-Woerterbuch-Gelernt.png"]
+    },
+    "S-Woerterbuch-Rechtschreibung.dc.html": {
+      "title": "Wörterbuch: englische Schreibweise und Tippfehler",
+      "caption": "Wörterbuch: Amerikanisch / Britisch / Beides und „Typos you repeat“ (erfundene Tippfehler)",
+      "shots": ["spelling/spelling-card.png"]
+    },
+    "Schreibweise-4-Im-Woerterbuch.dc.html": {
+      "title": "Wort korrigieren im Wörterbuch",
+      "shots": ["abbreviations/3-edit-word.png"]
+    },
+    "S-Modelle.dc.html": {
+      "title": "Modelle",
+      "shots": ["canvas/S-Modelle.png"]
+    },
+    "S-Einstellungen.dc.html": {
+      "title": "Einstellungen",
+      "caption": "Einstellungen, ganze Seite, Leiste mit Symbolen: Allgemein (Darstellung, Ton, App), Diktat (mit Tippen), Wörterbuch, Meetings, Personen, Coach, Daten & Teilen, Prompts, Entwickler",
+      "shots": ["canvas/S-Einstellungen.png"]
+    },
+    "S-Meeting-Einstellungen.dc.html": {
+      "title": "Meeting-Einstellungen",
+      "caption": "Meeting-Einstellungen (Zahnrad), ganze Seite: Aufnahme starten, Kalender, Notizen, Sokki-Zeile, Zusammenfassung, Notizen per Mail, Telefon",
+      "shots": ["canvas/S-Meeting-Einstellungen.png"]
+    },
+    "S-Telefon-koppeln.dc.html": {
+      "title": "Telefon koppeln",
+      "caption": "Meeting-Einstellungen › Telefon, eingeschaltet: QR-Code zum Scannen mit der Sokki-App, Kopplungscode, „Neuer Code“, gekoppelte Telefone. Kein Kopieren/Einfügen mehr (nur Scannen koppelt, seit 9e05f879)",
+      "shots": ["main-window/s-telefon-koppeln.png"]
+    },
+    "S-Namen-aus-dem-Call.dc.html": {
+      "title": "Namen aus dem Call",
+      "shots": ["speakers/einstellungen-namen-aus-dem-call.png"]
+    },
+    "S-Notizen-an-alle.dc.html": {
+      "title": "Notizen an alle",
+      "caption": "Notizen an alle: von Anfang an an (ausschaltbar), Knopf in der Notiz, Meeting-Einstellungen › Notizen per Mail",
+      "intro": "Links die Notiz mit „An alle senden“, rechts die Einstellung mit verbundenem Gmail.",
+      "shots": [
+        "notes-to-all/standard-an.png",
+        "notes-to-all/einstellungen-gmail-verbunden.png"
+      ]
+    },
+    "S-Mail-wartet.dc.html": {
+      "title": "Notizen-Mail wartet 15 Min.",
+      "caption": "Die automatische Notizen-Mail geht 15 Min. nach der fertigen Notiz raus; bis dahin eine Zeile unter den Sprechern mit „Jetzt senden“ und „Nicht senden“. Umbenennen in der Zeit landet in der Mail (Robin 3.12., Version B)",
+      "shots": ["mail-delay/wartet.png"]
+    },
+    "S-Mail-Vermutung.dc.html": {
+      "title": "Notizen-Mail: unbestätigte Namen warten",
+      "caption": "Ein Name, den Sokki nur an der Stimme oder aus dem Call-Fenster erkannt hat und den keine Liste hat (Gästeliste, Huddle, Call), bekommt die Mail nicht von selbst: zweite Zeile mit „Doch an …“; ohne sichere Empfänger „Stimmt, an … senden“ (Robin 16.12., Regel A, Version A)",
+      "shots": [
+        "mail-held/vermutung-draussen.png",
+        "mail-held/ohne-gaesteliste.png"
+      ]
+    },
+    "Erinnerung-Einstellungen.dc.html": {
+      "title": "Vor Meetings erinnern",
+      "shots": ["meeting-reminder/settings-de.png"]
+    },
+    "Erinnerung-vor-dem-Meeting.dc.html": {
+      "title": "Erinnerung vor dem Meeting",
+      "volatile": "the spec sets the meeting times from the real clock (tests/meeting-reminder.spec.ts), so the times differ each run; scripts/ui-check.sh flags it only above 5 %",
+      "intro": "Zeile oben rechts, 3 Minuten vor dem Termin (einstellbar: 1, 3, 5 oder 10). Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "meeting-reminder/upcoming-de.png",
+        "meeting-reminder/screen-hint-de.png",
+        "meeting-reminder/two-de.png",
+        "meeting-reminder/running-de.png",
+        "meeting-reminder/in-person-de.png",
+        "meeting-reminder/no-link-phone-de.png"
+      ]
+    },
+    "Kalender-A-Eigene-Gruppe.dc.html": {
+      "volatile": "the reminder row's highlight is still fading when the picture is taken; scripts/ui-check.sh flags it only above 5 %",
+      "title": "Kalender",
+      "caption": "Meeting-Einstellungen › Kalender: Google Kalender direkt (je Konto eine Zeile) und der Kalender des Mac",
+      "intro": "Links noch nichts verbunden, rechts ein Google-Konto und der Mac-Kalender.",
+      "shots": [
+        "meeting-reminder/calendar-off-de.png",
+        "meeting-reminder/calendar-on-de.png"
+      ]
+    },
+    "Einrichtung-KI-Programme.dc.html": {
+      "title": "Einrichtung: KI-Programme",
+      "caption": "Einrichtung, eigener Schritt nach den Modellen (nur mit Meetings, nur wenn ein gefundenes Programm noch nicht verbunden ist): je Programm ein Schalter, an; darunter, an wen geht, was sie lesen. „Verbinden“ schreibt ihre Einstellungen",
+      "shots": ["ai-programs/setup-ai-de.png"]
+    },
+    "Einrichtung-4-Erst-zeigen.dc.html": {
+      "title": "Einrichtung: Kalender",
+      "caption": "Einrichtung, Schritt Kalender (nur mit Meetings auf dem Mac): erst die Erinnerung zeigen, dann Google Kalender oder Mac-Kalender",
+      "intro": "Noch nichts verbunden · verbunden mit dem nächsten Termin · zwei Google-Konten, „Weiteres Google-Konto …“ verbindet das nächste · Google-Anmeldung ging nicht, der Mac-Kalender wird der Hauptknopf.",
+      "shots": [
+        "meeting-reminder/setup-calendar-off-de.png",
+        "meeting-reminder/setup-calendar-on-de.png",
+        "meeting-reminder/setup-calendar-two-de.png",
+        "meeting-reminder/setup-calendar-blocked-de.png"
+      ]
+    },
+    "Von-selbst-aufgenommen.dc.html": {
+      "title": "Von selbst aufgenommen",
+      "intro": "Karte oben rechts, 20 s, wenn Sokki ein Gespräch ohne Call von selbst aufnimmt: Karte, Maus darüber, Auto-Start aus. Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "main-window/prompt-auto-de.png",
+        "main-window/prompt-auto-hover-de.png",
+        "main-window/prompt-auto-off-de.png"
+      ]
+    },
+    "Wortrichter-Gelernt.dc.html": {
+      "title": "Wörterbuch: Beim Tippen gelernt",
+      "caption": "Was das Sprachmodell nach Tipp-Pausen gelernt hat, Neuestes zuerst, je mit Rückgängig (erfundene Wörter)",
+      "shots": ["word-judge/learned-de.png"]
+    },
+    "Wort-2-Pille.dc.html": {
+      "title": "Wort-Pille beim Tippen",
+      "intro": "Nach einer Tipp-Pause prüft das Sprachmodell unbekannte Wörter; die Pille zeigt, was es gelernt hat: ein Tippfehler (Rückgängig), ein neues Wort (Bearbeiten, Rückgängig), mehrere (Zeigen öffnet die Liste im Wörterbuch). Dazu: Amerikanisch oder Britisch (einmal, Amerikanisch zuerst) und was ab jetzt gilt; hinzugefügt, Abkürzung. Unten läuft die Zeit ab. Echte Größe.",
+      "shots": [
+        "word-pill/15-judged-fix.png",
+        "word-pill/16-judged-new-word.png",
+        "word-pill/17-judged-many.png",
+        "word-pill/12-english.png",
+        "word-pill/14-typo-fixed.png",
+        "word-pill/13-english-set.png",
+        "word-pill/2-added-light.png",
+        "word-pill/7-abbrev-set.png"
+      ]
+    },
+    "Live-Panel-Aufraeumen.dc.html": {
+      "title": "Live-Panel: fertige Stücke aufgeräumt",
+      "volatile": "the level bars move with the test's audio; scripts/ui-check.sh flags it only above 5 %",
+      "intro": "Fertige Stücke erscheinen aufgeräumt, das Neueste gedimmt roh. Echte Größe ×1,5.",
+      "scale": 1.5,
+      "shots": [
+        "live-cleanup/1-raw.png",
+        "live-cleanup/2-raw-appended.png",
+        "live-cleanup/3-replaced.png",
+        "live-cleanup/4-long.png"
+      ]
+    },
+    "Live-Zum-Neuesten.dc.html": {
+      "title": "Laufendes Meeting: Zum Neuesten",
+      "shots": ["live-tail/reading-de.png"]
+    },
+    "Belege-1-Springen.dc.html": {
+      "title": "Zeitmarke springt ins Transkript",
+      "shots": ["summary-cites/jump-de.png"]
+    },
+    "Belege-2-Zeitmarken.dc.html": {
+      "title": "Zusammenfassung mit Zeitmarken",
+      "shots": ["summary-cites/marks-de.png"]
+    },
+    "Belege-3-Zitat.dc.html": {
+      "title": "Zitat beim Hovern",
+      "shots": ["summary-cites/quote-de.png"]
+    },
+    "Setup-Purpose.dc.html": {
+      "title": "1 Wofür nutzt du Sokki?",
+      "intro": "Vier Kacheln, alle vorgewählt; je eine Zeile und darunter, was sie braucht. Abgewählt heißt aus. Workflows hängen an Meetings.",
+      "shots": ["setup/purpose-de.png"]
+    },
+    "Setup-Permissions.dc.html": {
+      "title": "2 Erlaubnisse (Diktat)",
+      "shots": ["main-window/setup-2-dictation-allowed.png"]
+    },
+    "Setup-Permissions-Gmail.dc.html": {
+      "title": "2 Erlaubnisse mit Gmail",
+      "shots": ["meeting-setup/setup-permissions-gmail-de.png"]
+    },
+    "Setup-WelcomeBack.dc.html": {
+      "title": "2 Willkommen zurück",
+      "intro": "Der Hinweis steht oben neben den Fortschrittsstrichen, nicht über dem Titel.",
+      "shots": ["setup/welcome-back-de.png"]
+    },
+    "Setup-Models.dc.html": {
+      "title": "3 Deine Modelle",
+      "intro": "Sprachmodell und Meeting-Notizen auf einem Bildschirm (nur mit Meetings). Gemma 4 E4B vorgewählt, Claude Sonnet 5.5, GPT-6 Luna und Copilot Auto (GitHub Copilot CLI, „wird gemessen“) daneben, jedes mit seiner Note (7 echte Calls, blind bewertet). Ein angemeldetes Abo ist vorgewählt, wenn es eine Note hat; Copilot Auto noch nicht. Wer eins wählt, liest, wohin das Transkript geht; fehlt Codex, Claude Code oder Copilot CLI, installiert Sokki es und öffnet die Anmeldung.",
+      "shots": [
+        "setup/models-cli.png",
+        "setup/models-cli-picked.png",
+        "setup/models-nocli.png"
+      ]
+    },
+    "Setup-Models-8GB.dc.html": {
+      "title": "3 Deine Modelle (8-GB-Mac)",
+      "shots": ["setup/models-8gb.png"]
+    },
+    "Setup-Models-Kostenlos.dc.html": {
+      "title": "3 Deine Modelle ohne Gemma und ohne Abo: kostenlos mit ChatGPT",
+      "intro": "8-GB- oder Intel-Mac ohne angemeldetes Claude: oben die Karte „Kostenlos, ohne Download“ mit GPT-6 Luna über ChatGPT Free, vorgewählt (Robin 17.12.). „Kostenlos einrichten“ installiert Codex und öffnet OpenAIs Anmeldung, wo man auch ein Konto anlegt; die Schritte haken sich in der Karte ab. Darunter bleibt Gemma sichtbar, „Nicht empfohlen für deinen Mac (8 GB)“ und „schwächere Notizen“ (Robin 18.12.); die Abo-Modelle liegen in einer eingeklappten Zeile. Ist Copilot CLI schon installiert, steht Copilot oben (rechts); dann ist kein Platz mehr, und Gemma steht in der eingeklappten Zeile.",
+      "shots": [
+        "setup/models-free.png",
+        "setup/models-free-done.png",
+        "setup/models-free-copilot.png"
+      ]
+    },
+    "Setup-Sprachmodell.dc.html": {
+      "title": "3 Sprachmodell nach Rechner",
+      "intro": "Welches Sprachmodell empfohlen ist, hängt am Rechner, nicht an der Sprache (Robin 10.12. und 11.12.): Apple Silicon ab 16 GB oder eine Grafikkarte ab 6 GB bekommt Cohere Transcribe 2, auch für nur Englisch oder Englisch und Deutsch; alle anderen Parakeet. Das andere steht immer als zweite Karte da, mit seinem Pro und Contra. Links ein Mac mit 16 GB, rechts ein 8-GB-Mac.",
+      "scale": 0.5,
+      "shots": ["setup/speech-strong-mac.png", "setup/speech-standard-mac.png"]
+    },
+    "Setup-Share.dc.html": {
+      "title": "4 Sokki besser machen?",
+      "intro": "Eigener Schritt nach den Modellen, nur wenn die Frage fällig ist. Eine Frage, „Nein danke“ und „Ja, teilen“ gleich groß; erst nach dem Ja „Noch mehr helfen?“ mit Texten und dem Ton der Diktate, beide aus (der Ton erst mit den Texten). Robin wählte E am 5.12.",
+      "scale": 0.5,
+      "shots": [
+        "setup/share-de.png",
+        "setup/share-yes-de.png",
+        "setup/share-audio-de.png"
+      ]
+    },
+    "Setup-TryIt.dc.html": {
+      "title": "5 Give it a try",
+      "shots": ["main-window/setup-5-try.png"]
+    },
+    "Setup-AllSet.dc.html": {
+      "volatile": "the drawn demo animates; scripts/ui-check.sh flags it only above 5 %",
+      "title": "6 You're all set",
+      "shots": ["main-window/setup-6-all-set.png"]
+    },
+    "Meeting-Bildschirm-Erlauben.dc.html": {
+      "title": "Bildschirmaufnahme erlauben",
+      "intro": "Darf Sokki den Bildschirm nicht aufnehmen, kommt es mit diesem Dialog nach vorn: einmal beim Start (nur wenn es noch nie gefragt hat, auch nicht in der Einrichtung) und einmal pro Meeting, das den Bildschirm will (Knopf der Pille, Call- oder Kalender-Zeile). „Später“ fragt nichts mehr. Nach „Erlauben“ wartet er auf macOS und geht von selbst zu; nach 4 s sagt er, was zu tun ist, wenn Sokki in der Liste fehlt. Beim Start, im Meeting, und der Hinweis „Sokki fehlt in der Liste?“. Robins Wahl B, 8.12.2026.",
+      "scale": 0.6,
+      "shots": [
+        "screen-permission/dialog-de.png",
+        "screen-permission/dialog-de-during.png",
+        "screen-permission/dialog-de-not-listed.png"
+      ]
+    },
+    "F5-Titel.dc.html": {
+      "title": "Titel gleich nach dem Stopp",
+      "shots": ["canvas/F5-Titel.png"]
+    },
+    "Meeting-mit-Bildschirm.dc.html": {
+      "title": "Menü am Start-Knopf",
+      "caption": "Menü am Start-Knopf: Meeting mit Bildschirm, Datei transkribieren ⌘O",
+      "shots": ["canvas/Meeting-mit-Bildschirm.png"]
+    },
+    "S-Sprecher-merken.dc.html": {
+      "volatile": "the made-up meeting starts at the real clock, so its times differ each run; scripts/ui-check.sh flags it only above 5 %",
+      "title": "Künftig von selbst erkennen?",
+      "shots": ["canvas/S-Sprecher-merken.png"]
+    },
+    "Pille-oeffnet-Meeting.dc.html": {
+      "title": "Klick auf die Pille öffnet das Meeting",
+      "intro": "Die Aufnahme-Pille: Maus darüber zeigt „Meeting öffnen“, ein Klick öffnet Sokki auf dem laufenden Meeting; der rote Knopf stoppt. Echte Größe ×3.",
+      "scale": 3,
+      "crop": [0, 0, 160, 80],
+      "shots": ["pill-open-meeting/pill-hover.png"]
+    },
+    "Pille-Bildschirm.dc.html": {
+      "title": "Bildschirm in der Aufnahme-Pille dazunehmen",
+      "intro": "Links vom Stopp: ein Klick nimmt den Bildschirm ab jetzt mit auf (blau mit rotem Punkt), ein zweiter nimmt ihn wieder raus; jedes Stück wird ein eigenes Video. Ohne Erlaubnis für Bildschirmaufnahme sagt die Pille 4 s lang „Erst oben rechts erlauben“, und oben rechts fragt Sokki nach der Erlaubnis (8.12.). Robins Wahl A, 7.12.2026. Echte Größe ×3.",
+      "scale": 3,
+      "crop": [0, 0, 200, 110],
+      "shots": [
+        "pill-screen/1-hover.png",
+        "pill-screen/2-on.png",
+        "pill-screen/3-not-allowed.png"
+      ]
+    },
+    "Pille-Bildschirm-Auswahl.dc.html": {
+      "title": "Was aufgenommen wird: Auswahl von macOS",
+      "intro": "Jeder Start mit Bildschirm (Fenster, Pille, Call- und Kalenderzeile) öffnet die Auswahl von macOS: ein Fenster, eine App oder ein Bildschirm, wie beim Teilen in Google Meet. Die Pille sagt „Wähle, was aufgenommen wird …“, dann was gewählt wurde. Auswahl geschlossen: das Meeting läuft ohne Bildschirm, ohne Fehlermeldung. Robins Wahl 2, 10.12.2026. Echte Größe ×3.",
+      "scale": 3,
+      "crop": [0, 0, 440, 60],
+      "shots": ["pill-screen/4-picking.png", "pill-screen/5-chosen.png"]
+    },
+    "S-Sprachmodell.dc.html": {
+      "title": "Modelle › Sprachmodell",
+      "shots": ["canvas/S-Sprachmodell.png"]
+    },
+    "KI-Abo-Einstellungen.dc.html": {
+      "title": "Modelle › Sprachmodell: jedes Modell mit seiner Note",
+      "intro": "Claude Sonnet 5.5, Claude Opus 5.5, GPT-6 Luna, Copilot Auto (GitHub Copilot CLI, noch ohne Note: „wird gemessen“) und Gemma 4 E4B nach ihrer Note; Ollama und API-Schlüssel eingeklappt. Ein Klick öffnet die Zustimmung (bei Copilot: „Deine Transkripte gehen dann an GitHub“); ist die CLI nicht da, installiert Sokki sie und öffnet die Anmeldung im Browser. Abgemeldet oder Limit: Gemma springt ein.",
+      "shots": [
+        "cli-llm/a-gefunden.png",
+        "cli-llm/a-zustimmung.png",
+        "cli-llm/a-gewaehlt.png",
+        "cli-llm/a-abgemeldet.png",
+        "cli-llm/a-limit.png",
+        "cli-llm/a-einrichten.png",
+        "cli-llm/copilot-zustimmung.png"
+      ]
+    },
+    "Claude-Abos.dc.html": {
+      "title": "Modelle › Sprachmodell: mehrere Claude-Abos",
+      "intro": "Mehrere Claude-Logins auf dem Mac (Robin wählte A, 11.12.): eine Zeile je Abo mit Adresse und Zustand. Ist eins am Limit, schreibt das nächste weiter, ohne Warnung; die Warnung kommt erst, wenn alle am Limit sind, dann schreibt Gemma. Erfundene Adressen.",
+      "shots": [
+        "claude-logins/zweites-schreibt.png",
+        "claude-logins/beide-bereit.png",
+        "claude-logins/alle-am-limit.png"
+      ]
+    },
+    "Notiz-Kurz-gesagt.dc.html": {
+      "title": "Notiz: TL;DR oben, welches Modell schrieb",
+      "caption": "Notiz: TL;DR oben, „Neu“ und „Prompt“ an der Überschrift, welches Modell schrieb",
+      "intro": "Jede Zusammenfassung beginnt mit „TL;DR“; an der Überschrift „Neu“ und „Prompt“. Darunter das Modell mit seiner Note; schreibt ein angemeldetes Claude besser: „Neu mit Claude Sonnet 5.5 · 4,9“.",
+      "shots": ["notes-paths/notiz-gemma.png"]
+    },
+    "Notiz-Neu-zusammenfassen.dc.html": {
+      "title": "Zusammenfassung neu schreiben",
+      "caption": "Zusammenfassung neu schreiben: läuft, dann „Vorherige zurück“",
+      "intro": "Oben läuft es: die alte Fassung bleibt lesbar. Unten fertig, mit „Vorherige zurück“.",
+      "shots": [
+        "notes-paths/notiz-laeuft.png",
+        "notes-paths/notiz-vorherige.png"
+      ]
+    },
+    "Einstellungen-Prompts.dc.html": {
+      "title": "Einstellungen › Prompts",
+      "caption": "Einstellungen › Prompts: aus dem Meeting und aus den Einstellungen",
+      "intro": "Oben aus einem Meeting gekommen (Brotkrumen zurück, „Neu zusammenfassen“), unten über die Einstellungen.",
+      "shots": [
+        "notes-paths/prompt-seite.png",
+        "notes-paths/prompt-einstellungen.png"
+      ]
+    },
+    "Namen-im-Web.dc.html": {
+      "volatile": "the made-up meeting starts at the real clock, so its times differ each run; scripts/ui-check.sh flags it only above 5 %",
+      "title": "Namen im Web prüfen: korrigiert, Rückgängig, Schalter, Wörterbuch",
+      "caption": "Namen im Web prüfen (A3): korrigierte Namen unter der Zusammenfassung, Schalter, Wörterbuch",
+      "intro": "Claude Code oder Codex korrigiert falsch gehörte Firmen-, Produkt- und Ortsnamen beim Zusammenfassen, auch im Transkript. 1) darunter je Name „gehört → richtig  Rückgängig“. 2) einer zurückgenommen: durchgestrichen, „Wiederherstellen“. 3) der Schalter unter Claude Code, standardmäßig an. 4) Wörterbuch: gelernt mit dem Meeting dahinter, echte Wörter „nur Hinweis“.",
+      "shots": [
+        "name-check/1-korrigiert.png",
+        "name-check/2-rueckgaengig.png",
+        "name-check/3-schalter.png",
+        "name-check/4-woerterbuch.png"
+      ]
+    },
+    "Wort-korrigieren.dc.html": {
+      "volatile": "the made-up meeting starts at the real clock, so its times differ each run; scripts/ui-check.sh flags it only above 5 %",
+      "title": "Wort korrigieren, wo man liest",
+      "intro": "Seit 16.12.: Wort unter der Maus gepunktet, Klick öffnet das Feld am Wort mit den anderen gehörten Formen: sichere angehakt, unsichere zum Anhaken. „Überall“ (Enter) ändert dieses und ältere Meetings und legt die Regel „Gehört als“ an, „Nur hier“ nur diese Stelle. Danach „Rückgängig ⌘Z“ und „Regel ansehen“. Ins Transkript springt in der Zusammenfassung die Zeitmarke. Gleich in Diktaten.",
+      "scale": 0.75,
+      "shots": [
+        "fix-word/hover-de.png",
+        "fix-word/card-de.png",
+        "fix-word/done-de.png",
+        "fix-word/mark-de.png",
+        "fix-word/dictation-de.png"
+      ]
+    },
+    "Coach-Profil.dc.html": {
+      "title": "Coach › Wer du bist",
+      "caption": "„Wer du bist“, alle 4 Wochen vom Sprachmodell als freies HTML geschrieben (hier erfunden): kurz gesagt, dein Job geraten, Big Five, Gleichklang mit einer Person, Chronotyp, zum Spaß. Jedes Zitat geprüft und klickbar, eines nicht gefunden und durchgestrichen; „Mehr dazu“-Links zu Wikipedia und Chips „Claude“ / „ChatGPT“, die einen neuen Chat mit der Frage öffnen. In der Liste links nur noch „Wer du bist“ und „Diese Woche“ (Robin 8.12.). Die Seite läuft abgeschottet, ohne Zugriff auf Sokki und ohne Verbindung nach draußen, in den Farben, Schriften und Radien der App.",
+      "shots": ["coach/coach-profil.png"]
+    },
+    "Coach-Woche.dc.html": {
+      "title": "Coach › Diese Woche",
+      "caption": "„Diese Woche“, jeden Montag aus den letzten sieben Tagen (hier erfunden): die Woche in großen Zahlen gegen das Übliche, genau drei Dinge zum Ausprobieren mit Belegen, Gottman diese Woche mit Link zu den vier Reitern.",
+      "shots": ["coach/coach-woche.png"]
+    },
+    "Coach-Einstellungen.dc.html": {
+      "title": "Einstellungen › Coach (Zahnrad am Profil)",
+      "caption": "Das Zahnrad am Profil öffnet Einstellungen an der Gruppe „Coach“: weich hingescrollt, die Gruppe leuchtet kurz (Ring pulsiert zweimal), oben bleibt „Coach › Einstellungen“ und führt zurück. Seiten von selbst schreiben, Modell für die Seiten, je ein Prompt für „Wer du bist“ und „Diese Woche“ eingeklappt mit „zuletzt geändert von Claude“ (über sokki coach prompt) und Sokkis Prompt zurück; rechts aufgeklappt.",
+      "shots": [
+        "coach/coach-einstellungen.png",
+        "coach/coach-einstellungen-prompt.png"
+      ]
+    },
+    "Workflows.dc.html": {
+      "title": "Workflows",
+      "intro": "Was Sokki von selbst tut (Design E2, Robin 2.12.2026): nach Auslöser gruppiert, je Workflow der Titel, rechts der letzte Lauf (✓ oder ✗ mit Zeit), grau die Zeit („15 Min. vorher“) und der Schalter. Der Schritt nach jedem Meeting heißt „Zusammenfassung und Aufgaben schreiben“. Ein Klick auf eine Zeile öffnet rechts ihr Panel (Robin 17.12.2026, 1A 2A 3A+B): was sie tut, Verlauf mit Protokoll, „Löschen“ nur bei eigenen Hooks, darunter der Chat mit Claude Code über diesen Workflow; das Zahnrad ist weg. Bei „Aufgaben abarbeiten lassen“ stehen Agent und „Weiter in“ im Panel, Befehl und Prompt aufklappbar. Schlägt ein Workflow fehl, meldet Sokki das wie jeden Fehler; „Workflow öffnen“ öffnet sein Panel. „Neuer Workflow“ per Chat: der neue Hook steht gestrichelt als Entwurf, bis man ihn einschaltet. Daten erfunden.",
+      "scale": 0.75,
+      "shots": [
+        "workflows/uebersicht.png",
+        "workflows/panel-aufgaben.png",
+        "workflows/panel-hook.png",
+        "workflows/fehler-hinweis.png",
+        "workflows/vor-dem-meeting.png",
+        "workflows/neu-ergebnis.png",
+        "workflows/anpassen-aufgaben.png",
+        "workflows/anpassen-hook.png",
+        "workflows/weiter-in.png",
+        "workflows/loeschen.png",
+        "workflows/geloescht.png",
+        "workflows/antigravity.png"
+      ]
+    },
+    "Aufgaben.dc.html": {
+      "title": "Aufgaben",
+      "intro": "Alle Aufgaben aus allen Meetings in der Seitenleiste unter Meetings (Entwurf 1 + Standard A, Robin 10.12.2026; Runde zwei V1 „Ruhige Zeile + Neu anfangen“, 14.12.). Offen / Alle / Erledigt, je Meeting gruppiert, eine ruhige Zeile pro Aufgabe; Zeit und Zitat erst beim Zeigen, die Zeit springt ins Transkript. Abhaken schreibt den Haken in die Notiz. „Neu anfangen“ blendet alle offenen Aufgaben bisheriger Meetings aus, ohne Notizen zu ändern; „Wieder zeigen“ holt sie zurück. Oben rechts der Schalter „In der Seitenleiste“. „Neue Aufgaben ⌄“ ist derselbe Schalter wie Workflows › Aufgaben abarbeiten lassen. „Erledigen lassen“ gibt eine Aufgabe an Claude Code oder Codex und hakt sie ab. Was der Agent in einer Sitzung vorbereitet hat, setzt ein „Weiter in Claude“ pro Meeting in dessen Überschrift fort; jede Aufgabe trägt nur „vorbereitet“ (Robin 17.12.2026, 4A). Ohne Sitzung wartet das Vorbereitete an der Aufgabe. Daten erfunden.",
+      "scale": 0.75,
+      "shots": [
+        "tasks/liste.png",
+        "tasks/zeigen.png",
+        "tasks/neu-anfangen.png",
+        "tasks/erledigen-lassen.png",
+        "tasks/vorbereitet.png",
+        "tasks/weiter-in-claude.png"
+      ]
+    },
+    "Meeting-Workflows.dc.html": {
+      "title": "Meeting › Vorbereitet",
+      "caption": "Lief für ein Meeting „Aufgaben abarbeiten lassen“, steht über seiner Notiz eine schmale Leiste: was der Agent vorbereitet hat und ein Klick „Weiter in Claude“ (oder Codex, OpenCode, T3 Code), der die Sitzung in der eigenen Agenten-App fortsetzt (Robin 17.12.2026, 4A; ersetzt den Tab „Workflows“). Auch bei ausgeblendeter Aufgaben-Seite erreichbar. Daten erfunden.",
+      "shots": ["meeting-workflows/leiste-de.png"]
+    },
+    "S-Person-hinzufuegen.dc.html": {
+      "title": "Person hinzufügen",
+      "caption": "„+ Person“ am Ende der Sprecher: wer dabei war und nichts sagte, aus der Einladung oder von Sokki gekannt; danach ein gestrichelter Chip mit durchgestrichenem Mikro, in Notiz und Mail",
+      "intro": "Für jemanden, der im Call war, aber nichts gesagt hat: Er kommt in die Notiz (Teilnehmer, Suche, Workflows) und bekommt die Notizen per Mail. Transkript und Zusammenfassung bleiben.",
+      "shots": ["add-person/karte.png", "add-person/danach.png"],
+      "scale": 0.5
+    },
+    "Windows-Meetings.dc.html": {
+      "title": "Windows: Meetings",
+      "caption": "Windows (Beta, noch nicht veröffentlicht): Meetings wie auf dem Mac, Kürzel mit Ctrl und Alt.",
+      "shots": ["windows/meetings-dark.png"]
+    },
+    "Windows-Workflows.dc.html": {
+      "title": "Windows: Workflows",
+      "caption": "Windows: Workflows laufen in Git Bash, der sokki-Befehl liegt im PATH (W9). Ohne Hinweis im Call-Chat (braucht macOS).",
+      "shots": ["windows/workflows-dark.png"],
+      "crop": [0, 0, 1120, 720]
+    },
+    "Windows-Einrichtung.dc.html": {
+      "title": "Windows: Einrichtung",
+      "caption": "Windows: die Einrichtung bietet Diktieren, Meetings und Workflows; Texte sagen „PC“, wo der Mac „Mac“ sagt (W12).",
+      "shots": ["windows/purpose-dark.png"]
+    },
+    "Windows-Meeting-Einstellungen.dc.html": {
+      "title": "Windows: Meeting-Einstellungen",
+      "caption": "Windows: Kalender aus dem klassischen Outlook auf dem PC (ein Schalter), Bildschirmvideos behalten wie auf dem Mac. Ohne Hinweis im Call-Chat und Namen aus dem Call (brauchen macOS).",
+      "shots": ["windows/meeting-settings-dark.png"]
+    },
+    "Windows-Kalender.dc.html": {
+      "title": "Windows: Einrichtung, Kalender",
+      "caption": "Windows: die Einrichtung verbindet den Outlook-Kalender; mit Sokkis Google-Anmeldung im Build steht Google Kalender daneben.",
+      "shots": ["windows/calendar-dark.png"]
+    }
+  }
+}

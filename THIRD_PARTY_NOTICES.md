@@ -35,10 +35,17 @@ card:
 - Speech recognition: NVIDIA Parakeet and other models from Handy's catalog
   (Models page in the app)
 - Speaker detection: NVIDIA Sortformer (streaming, 4 speakers)
-- Summaries on your Mac: Qwen 3.5 9B (Apache-2.0) by Alibaba's Qwen team,
-  as a GGUF file quantized by Unsloth; optionally through [Ollama](https://ollama.com)
-- Dictation cleanup on your Mac: Gemma 4 E4B (Apache-2.0) by Google
-  DeepMind, with its MTP draft model, as GGUF files quantized by Unsloth
+- Summaries and dictation cleanup on your Mac: Gemma 4 E4B (Apache-2.0,
+  as stated on Google's model card google/gemma-4-E4B-it) by Google
+  DeepMind, with its MTP draft model, as GGUF files quantized by Unsloth;
+  optionally through [Ollama](https://ollama.com)
+- Search by meaning: EmbeddingGemma-300M by Google DeepMind
+  ([google/embeddinggemma-300m](https://huggingface.co/google/embeddinggemma-300m)),
+  as the Q8_0 GGUF file converted by ggml-org
+  ([ggml-org/embeddinggemma-300M-GGUF](https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF)).
+  Not Apache-2.0: Gemma is provided under and subject to the Gemma Terms of
+  Use found at [ai.google.dev/gemma/terms](https://ai.google.dev/gemma/terms),
+  including the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)
 
 Optional cloud summaries (Anthropic, OpenAI, OpenRouter) are subject to each
 provider's terms.
@@ -55,6 +62,21 @@ were spoken by [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), whose
   `llama-server` ships inside the app and runs the summary and dictation
   cleanup models on the GPU.
+
+- [ammonia](https://github.com/rust-ammonia/ammonia) (MIT/Apache-2.0)
+  and [DOMPurify](https://github.com/cure53/DOMPurify) (Apache-2.0/MPL-2.0)
+  clean the coach's profile HTML before it is stored and shown.
+
+## Data
+
+- `crates/sokki-engine/data/common-de.txt.gz` and `common-en.txt.gz`: word
+  forms with a Zipf frequency of at least 3 from
+  [wordfreq](https://github.com/rspeer/wordfreq) 3.1.1 by Robyn Speer and
+  contributors, whose data is licensed
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) (built
+  from Wikipedia, OpenSubtitles, SUBTLEX and other sources). The two lists
+  are a derived work under the same licence; they tell the coach which
+  words are rare (`crates/sokki-engine/src/vocab.rs`).
 
 The Rust crates and npm packages Sokki depends on are listed in
 `Cargo.lock` and `bun.lock`, each under its own license.

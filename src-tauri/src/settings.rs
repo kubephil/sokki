@@ -4,8 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::fmt;
-use tauri::AppHandle;
-use tauri_plugin_store::StoreExt;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Runtime};
+use tauri_plugin_store::{Store, StoreExt};
 
 pub const APPLE_INTELLIGENCE_PROVIDER_ID: &str = "apple_intelligence";
 pub const APPLE_INTELLIGENCE_DEFAULT_MODEL_ID: &str = "Apple Intelligence";
@@ -182,6 +183,39 @@ pub enum ShortcutActivation {
     /// (`hold_threshold_ms`).
     #[default]
     HoldOrToggle,
+}
+
+/// Whether Sokki tells the others in the meeting chat that it records
+/// (`MeetingSettings::chat_notice`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatNoticeMode {
+    /// On every recorded call, a row top right offers to post the line.
+    Ask,
+    /// Posted on every recorded call, without asking.
+    Always,
+    /// The default (Robin, 2026-12-07: "Wir wollen den User nicht direkt
+    /// nerven"): no row, nothing posted.
+    #[default]
+    Never,
+}
+
+/// What Sokki keeps of the user's own voice from meetings in "Deine Daten"
+/// (`voice_data::add_meeting`; `MeetingSettings::meeting_clips`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingClips {
+    /// Every own microphone segment, until the user deletes them (the
+    /// only way until 10 Dec 2026).
+    Keep,
+    /// Deleted 30 days after the meeting. The default (Robin, 10 Dec 2026:
+    /// "dass man seine eigenen snippets 30 Tage behält, falls man damit
+    /// iwas machen will").
+    #[default]
+    Days30,
+    /// None: nothing of a meeting goes into "Deine Daten", and turning this
+    /// on deletes the meeting clips already kept.
+    None,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
@@ -468,6 +502,43 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default = "default_custom_words")]
     pub custom_words: Vec<String>,
+    /// Developer mode, "Keep what I write": saves the text the user sends
+    /// or leaves in any app, with the app and the time, in
+    /// `<app data>/typing_log/` on this computer only (`sokki-journal`).
+    /// Never password fields, secure input, terminals or password managers.
+    /// On by default on the Mac since schema 9 (Robin, 2026-11-26: the data
+    /// stays on the Mac, and word learning and autocorrect learn from it);
+    /// off by default on Windows until Robin decides (office PCs).
+    #[serde(default = "default_keep_what_i_write")]
+    pub keep_what_i_write: bool,
+    /// Apps "Keep what I write" never reads, as bundle ids, on top of the
+    /// built-in list (password managers, terminals). E.g. ["com.apple.mail"].
+    #[serde(default)]
+    pub journal_excluded_apps: Vec<String>,
+    /// Learn names and terms from what "Keep what I write" keeps: once a
+    /// day while the Mac is idle, a local language model checks each new
+    /// word and Sokki speaks it to itself to hear how the speech model
+    /// writes it (`learn_words.rs`). Does nothing while the journal is off.
+    /// On by default (schema 11, Robin, 2026-11-26).
+    #[serde(default = "default_learn_words")]
+    pub learn_words: bool,
+    /// Words learned from the user's writing (Vocabulary › Learned from
+    /// your writing). They reach dictation and meeting summaries like the
+    /// Vocabulary list.
+    #[serde(default)]
+    pub vocabulary_learned: Vec<String>,
+    /// How the speech model writes a word ("Fassel" for "Vercel"): from the
+    /// hear test or from the user's own fixes. Dictations get these fixed
+    /// exactly.
+    #[serde(default)]
+    pub vocabulary_heard_as: Vec<HeardAs>,
+    /// Learned words and "heard as" forms the user removed, lowercase:
+    /// never learned again.
+    #[serde(default)]
+    pub vocabulary_rejected: Vec<String>,
+    /// When word learning last ran, ms since 1970.
+    #[serde(default)]
+    pub learn_words_last_run: u64,
     #[serde(default)]
     pub model_unload_timeout: ModelUnloadTimeout,
     #[serde(default = "default_word_correction_threshold")]
@@ -523,11 +594,24 @@ pub struct AppSettings {
     pub paste_delay_ms: u64,
     #[serde(default = "default_paste_delay_after_ms")]
     pub paste_delay_after_ms: u64,
-    /// Debug-gated ("beta") receipt-sequenced paste: restore the clipboard only
-    /// after the target app actually reads the transcript, instead of after a
-    /// fixed delay. See `paste_tx`. macOS and Windows only.
+    /// Windows, debug-gated ("beta"): receipt-sequenced paste, restoring the
+    /// clipboard only after the target app reads the transcript instead of
+    /// after a fixed delay. See `paste_tx`. Always on for macOS since
+    /// 2026-12-10, whatever this says.
     #[serde(default)]
     pub reliable_paste: bool,
+    /// Beta, macOS: writing mode (`writing.rs`). The post-processing key
+    /// (⌥⇧Space) records an instruction ("reply that Friday works"); Sokki
+    /// reads the app in front (selection, field, the window's text), finds
+    /// passages in the meetings and pastes what a language model writes.
+    /// Off by default; `sokki config writing_beta true` turns it on
+    /// (docs/research/scribe-mode-2026-12.md).
+    #[serde(default)]
+    pub writing_beta: bool,
+    /// Writing mode with Claude Code instead of the built-in model: the
+    /// instruction, the window's text and the passages go to Anthropic.
+    #[serde(default)]
+    pub writing_beta_claude: bool,
     #[serde(default = "default_typing_tool")]
     pub typing_tool: TypingTool,
     #[serde(default)]
@@ -537,17 +621,74 @@ pub struct AppSettings {
     /// Clean up each dictation with the built-in cleanup model before it
     /// is pasted (`dictation_cleanup`): fillers, repetitions and
     /// self-corrections out, misheard words and grammar fixed, paragraphs
-    /// and lists in. Only while the model is downloaded. Off until Robin
-    /// has tried it (release manager, 25.11.2026).
-    #[serde(default)]
+    /// and lists in. Only while the model is downloaded; without it (8 GB
+    /// Macs, or before the download) dictations are pasted as transcribed.
+    /// On by default since 26.11.2026 (Robin: "Cleanup standardmäßig an").
+    #[serde(default = "default_dictation_cleanup_enabled")]
     pub dictation_cleanup_enabled: bool,
+    /// Clean up dictations with the person's own Claude Code instead of the
+    /// built-in model, when Sokki finds it (`meetings.cli_path`, else where
+    /// `sokki_engine::llm::find_cli` looks). The dictation's text then goes
+    /// to Anthropic under their account. Sonnet changed no meaning in 15
+    /// real dictations (Gemma: 8), and its last step stays at 2.4–2.7 s
+    /// when the Mac is busy (3.12.2026). If Claude Code fails, the built-in
+    /// model takes over for that dictation. Off by default (Robin,
+    /// 3.12.2026: "aufbereiten möglich wenn man CLI hinterlegt").
+    #[serde(default)]
+    pub dictation_cleanup_cli: bool,
+    /// Claude's model for the dictation cleanup: "sonnet" or "haiku".
+    /// Empty: `dictation_cleanup::DEFAULT_CLI_MODEL`.
+    #[serde(default)]
+    pub dictation_cleanup_cli_model: String,
     /// Fix typos as you type, in the apps where macOS doesn't (Chrome, Slack,
     /// Claude …), with the phone keyboard's model (`autocorrect`). Backspace
     /// right after a fix undoes it. Never in Apple's apps, terminals, code
-    /// editors, password managers or password fields. macOS only. Off until
-    /// the user turns it on (Robin, 25.11.2026: for everyone, off by default).
-    #[serde(default)]
+    /// editors, password managers or password fields. macOS and Windows
+    /// (on Windows in every app but Office's, which fix typos on their own). On by
+    /// default since schema 13 (Robin, 2.12.2026: "Wir sind weit genug um
+    /// autocorrect und auch das Feature zum Wörter lernen per default bei
+    /// allen Nutzern an zu haben"); off by default before.
+    /// Each fix, undo and skipped fix is listed in `autocorrect_fixes.jsonl`
+    /// in the app data folder (typed word and fix only, stays on this computer).
+    #[serde(default = "default_true")]
     pub autocorrect_enabled: bool,
+    /// Learns words and typos while typing (word_judge.rs). A word typed key
+    /// by key that the system's spell checker doesn't know and autocorrect
+    /// leaves waits with its paragraph; when the user pauses, the language
+    /// model set for meetings (`meetings.llm_provider`; Claude Code, Codex or
+    /// a cloud model only: the built-in Gemma changed too many real words)
+    /// judges it once: a
+    /// typo becomes a typo fix (`typo_fixes`), a new word goes into the
+    /// Wörterbuch, unsure does nothing. Nothing shows while typing (until
+    /// 0.2.81 a pill asked); the Wörterbuch page lists what was learned, with
+    /// Undo. Words the paired phone's keyboard left go the same way. On the Mac,
+    /// Wörterbuch words are also taught to its spell checker, so no app
+    /// underlines them. macOS and Windows. On by default since schema 13, with autocorrect
+    /// (Robin, 2.12.2026: new words also help dictation, which knows the
+    /// Wörterbuch). Without Claude Code, Codex or a cloud model nothing is
+    /// judged, so it only learns for people who have one.
+    #[serde(default = "default_true")]
+    pub autocorrect_add_words: bool,
+    /// The user's abbreviations: typed key by key and ended like a word, a
+    /// short form is written out ("eig" -> "eigentlich"), wherever
+    /// autocorrect works. Backspace right after brings the short form back
+    /// once. Set on the Wörterbuch page or from the dictionary pill. macOS
+    /// and Windows (never in Office apps on Windows) (Robin, 29.11.2026).
+    #[serde(default)]
+    pub abbreviations: Vec<Abbreviation>,
+    /// How Sokki writes English words: American or British spelling, the other
+    /// one rewritten while typing ("organise" -> "organize"), or both left as
+    /// typed. None until the user picks, on the dictionary pill after typing a
+    /// word both ways, or on the Wörterbuch page (Robin, 30.11.2026). macOS and
+    /// Windows (never in Office apps on Windows).
+    #[serde(default)]
+    pub english_spelling: Option<EnglishSpelling>,
+    /// Typos the user told Sokki to fix from now on ("definately" ->
+    /// "definitely"), from the dictionary pill or the Wörterbuch page. Fixed
+    /// like an abbreviation while typing; Backspace right after keeps the typed
+    /// word once. macOS and Windows (never in Office apps on Windows).
+    #[serde(default)]
+    pub typo_fixes: Vec<TypoFix>,
     #[serde(default)]
     pub custom_filler_words: Option<Vec<String>>,
     /// Fresh installs default from the OS locale; existing stores are migrated
@@ -571,9 +712,11 @@ pub struct AppSettings {
     /// Experimental detector implementation. Silero remains the stable default.
     #[serde(default)]
     pub vad_backend: VadBackend,
-    /// Decode long audio in chunks cut at pauses, for models whose accuracy
-    /// degrades on long audio. Independent of `vad_enabled`, which only
-    /// decides whether silence is dropped from recordings.
+    /// Decode long audio in chunks cut at pauses: a dictation while it is
+    /// recorded (chunks of about 15 s, so the stop only waits for the last
+    /// one), a file only for models whose accuracy degrades on long audio.
+    /// Independent of `vad_enabled`, which only decides whether silence is
+    /// dropped from recordings.
     #[serde(default = "default_long_form_chunking")]
     pub long_form_chunking: bool,
     #[serde(default)]
@@ -590,6 +733,15 @@ pub struct AppSettings {
     /// Meeting notes (this fork): recording, speakers, summary and the notes folder.
     #[serde(default)]
     pub meetings: MeetingSettings,
+    /// The notes space's folder ("Notizen ⇧⌘N"): any folder of Markdown
+    /// files, also an Obsidian vault. Empty: the Obsidian vault opened last,
+    /// else ~/Documents/Notizen (`notes_space::default_root`).
+    #[serde(default)]
+    pub notes_space_dir: Option<String>,
+    /// Standalone notes ("+ Notiz", before 0.10.2) already copied into the
+    /// notes space as Markdown files, by id. Each is copied once.
+    #[serde(default)]
+    pub notes_space_imported: Vec<String>,
 }
 
 /// Settings for meeting notes. Every field falls back to its default when
@@ -608,25 +760,152 @@ pub struct MeetingSettings {
     /// Code"]. The summary prompt lists them, so the summary spells them
     /// right where the transcript has a misheard form ("Cloud Code"). The
     /// transcript itself stays as recognised. The dictation `custom_words`
-    /// are added automatically.
+    /// are added automatically. Dictation uses these words too: exact
+    /// "heard as" fixes, and the sound-and-spelling swap for words of 6+
+    /// letters.
     pub glossary: Vec<String>,
     /// Write a summary, decisions and action items with a language model.
+    /// Intel Macs: off until Claude Code, Codex or GitHub Copilot is picked (no built-in model there).
     pub summary_enabled: bool,
+    /// The coach: its two pages about the person, "Wer du bist" (every four
+    /// weeks) and "Diese Woche" (every Monday), written by the summary's
+    /// language model from the transcripts. Off: no page is written, not
+    /// even on "Neu schreiben". Text only; needs `summary_enabled`. (Until
+    /// 0.2.137 it also marked patterns in every meeting; dropped 8 Dec 2026.)
+    pub coach_enabled: bool,
+    /// The prompt of the coach's page "Wer du bist" (every four weeks):
+    /// what the summary's language model writes about the person from their
+    /// last 20 meetings, as free HTML. Empty: Sokki's own prompt
+    /// (`sokki_engine::profile::DEFAULT_PROMPT`: short version, job guessed,
+    /// Big Five, PrinciplesYou, types for fun, Gottman, listening and
+    /// conflict style, language style matching, hours, vocabulary). The app
+    /// adds the meetings and the numbers counted on this computer after it.
+    #[serde(default)]
+    pub coach_profile_prompt: String,
+    /// Who last changed `coach_profile_prompt`, for the line under it in
+    /// Einstellungen › Coach: "app" (in Sokki), or the name `sokki coach
+    /// prompt` gives (`SOKKI_BY`, "Claude" in a Claude Code session, else
+    /// "Terminal"). Empty: nobody yet.
+    #[serde(default)]
+    pub coach_profile_prompt_by: String,
+    /// When `coach_profile_prompt` last changed (Unix ms); 0: never.
+    #[serde(default)]
+    pub coach_profile_prompt_at_ms: i64,
+    /// The prompt of "Aufgaben abarbeiten lassen" (Workflows): a template
+    /// with `{{ich}} {{titel}} {{zeit}} {{teilnehmer}} {{aufgaben}}
+    /// {{notiz}}` that Sokki fills in after each meeting. Empty: Sokki's
+    /// own for the app language
+    /// (`sokki_engine::workflows::tasks::default_prompt`). Also `sokki
+    /// prompt set tasks`.
+    #[serde(default)]
+    pub tasks_prompt: String,
+    /// Who last changed `tasks_prompt`: "app", or what `sokki prompt set`
+    /// gives (`SOKKI_BY`, "Claude", "Terminal"). Empty: nobody yet.
+    #[serde(default)]
+    pub tasks_prompt_by: String,
+    /// When `tasks_prompt` last changed (Unix ms); 0: never.
+    #[serde(default)]
+    pub tasks_prompt_at_ms: i64,
+    /// What Claude Code may do in "Aufgaben abarbeiten lassen": its
+    /// `--tools`, `--permission-mode` and `--allowedTools` flags. Empty:
+    /// Sokki's, which keep it in the meeting's folder with Sokki's read
+    /// commands (`meeting_core::cli_llm::default_agent_flags`).
+    #[serde(default)]
+    pub tasks_flags_claude: String,
+    /// The same for Codex: its `--sandbox` and `-c` flags. Empty: Sokki's.
+    #[serde(default)]
+    pub tasks_flags_codex: String,
+    /// Where the person continues what "Aufgaben abarbeiten lassen"
+    /// prepared, after one click in the meeting: "" = the agent's own app
+    /// (Claude, Codex, …) with the run's session; "t3" = a new thread in
+    /// T3 Code in the meeting's workflow folder.
+    #[serde(default)]
+    pub tasks_continue_in: String,
+    /// The Aufgaben page in the sidebar: every task from every meeting.
+    /// Off: the entry is gone; notes still list their tasks, and
+    /// `sokki tasks` still finds them. Its switch is on the page itself and
+    /// in Einstellungen › Meetings (Robin, 14.12.2026: "Most users won't
+    /// want it, but they should turn it off themselves").
+    pub tasks_page: bool,
+    /// "Neu anfangen" on the Aufgaben page, Unix seconds: open tasks of
+    /// meetings that started before it leave "Offen" (they stay under
+    /// "Alle"). Nothing is written into the notes. 0: every open task shows.
+    pub tasks_since: i64,
+    /// The prompt of the coach's page "Diese Woche" (every Monday, from
+    /// the last seven days). Empty: Sokki's own prompt
+    /// (`sokki_engine::profile::DEFAULT_WEEK_PROMPT`: the week in numbers
+    /// against the usual, three things to try, Gottman, listening, the
+    /// week's moments, psychological safety).
+    #[serde(default)]
+    pub coach_week_prompt: String,
+    /// Who last changed `coach_week_prompt` (as `coach_profile_prompt_by`).
+    #[serde(default)]
+    pub coach_week_prompt_by: String,
+    /// When `coach_week_prompt` last changed (Unix ms); 0: never.
+    #[serde(default)]
+    pub coach_week_prompt_at_ms: i64,
+    /// Write the coach's pages by themselves ("Wer du bist" every four
+    /// weeks, "Diese Woche" every Monday). Off: only "Neu schreiben" and
+    /// `sokki coach profile [--week] --again` write one.
+    #[serde(default = "default_true")]
+    pub coach_profile_auto: bool,
+    /// The language model that writes the profile, as "provider|model"
+    /// (as the model picker names it: "claude_cli|sonnet", "local|qwen3.5:9b",
+    /// "builtin"). Empty: the summary's.
+    #[serde(default)]
+    pub coach_profile_model: String,
+    /// The prompt for meeting notes, all of it (`{{…}}` fields Sokki fills
+    /// in: language, speakers, dictionary, citations, the reply's shape).
+    /// Empty: Sokki's own (`meeting_core::summary::DEFAULT_PROMPT`).
+    #[serde(default)]
+    pub summary_prompt: String,
+    /// Who last changed `summary_prompt`: "app", or the name `sokki
+    /// summary prompt` gives (`SOKKI_BY`, "Claude", "Terminal").
+    #[serde(default)]
+    pub summary_prompt_by: String,
+    /// When `summary_prompt` last changed (Unix ms); 0: never.
+    #[serde(default)]
+    pub summary_prompt_at_ms: i64,
+    /// Check names while the summary is written: Claude Code and Codex look
+    /// up company, product and place names they don't know on the web and
+    /// correct misheard ones in the summary and the transcript; the
+    /// meeting lists them to take back. Never for people's names, and the
+    /// search query holds only the name (and at most "company", "software",
+    /// "app", "startup" or "place"). Never the calendar event's attendees
+    /// either. Other models don't check names.
+    /// A long meeting, summarised in parts, is not checked.
+    pub name_check: bool,
     /// End every summary (note, app, phone, copy) with the Sokki line
     /// ("Summarized by AI. Local, free, open source. Dictation app and
     /// meeting notetaker: sokki.org"). Only a supporter (`supporter_code`) can turn it off;
     /// without a valid code the line stays even when this is false.
     pub footer_enabled: bool,
-    /// Supporter code: proof of at least €20 paid for Sokki, checked offline
+    /// Supporter code: proof of a supporter licence bought for Sokki (from €15), checked offline
     /// (`sokki_engine::supporter`). Empty: none.
     pub supporter_code: String,
-    /// Which language model summarises: "builtin" (Qwen 3.5
-    /// 9B run by llama.cpp inside Sokki, on Macs with Apple silicon),
+    /// Bounty credit: euros given as bounties on tickets that don't make a
+    /// tier yet, as a signed code (`sokki_engine::supporter::credit`). It
+    /// counts toward the tiers: once bounties reach a tier's price, Sokki
+    /// swaps them for a supporter code by itself. Empty: none.
+    pub supporter_credit: String,
+    /// Which language model summarises: "builtin" (Gemma 4
+    /// E4B run by llama.cpp inside Sokki, on Apple silicon Macs and Windows PCs),
     /// "local" (the server at `llm_base_url`, normally Ollama; nothing
     /// leaves the computer either way), or a cloud provider: "anthropic",
     /// "openai" or "openrouter". A cloud
     /// provider gets the transcript; its API key is the one stored for
-    /// that provider under `post_process_api_keys`.
+    /// that provider under `post_process_api_keys`. Or a coding CLI the
+    /// person already has, signed in to their own subscription:
+    /// "claude_cli" (Claude Code), "codex_cli" (OpenAI Codex),
+    /// "copilot_cli" (GitHub Copilot CLI), "opencode_cli" (OpenCode) or
+    /// "agy_cli" (Google's Antigravity; it can hang, antigravity-cli#318);
+    /// OpenCode shows in the settings window once installed. Antigravity
+    /// is off for now: it keeps every conversation, so Sokki doesn't run it
+    /// (`cli_llm::AGY_FORGETS_VERIFIED`) and the built-in model writes. The
+    /// transcript then goes to that vendor under their account; if
+    /// the CLI fails, the built-in model takes over and a notice says so
+    /// (`sokki_engine::llm::run_job`). Summaries, titles and answers use
+    /// it; dictation cleanup and word learning never do.
     pub llm_provider: String,
     /// Model for the cloud provider. Empty: the provider's default
     /// (see `meeting::process::default_cloud_model`).
@@ -636,36 +915,199 @@ pub struct MeetingSettings {
     pub llm_base_url: String,
     /// Model on the local server.
     pub llm_model: String,
+    /// Model for a CLI provider: "opus", "sonnet", "haiku" for Claude
+    /// Code, a model name for Codex or GitHub Copilot (`copilot --model`;
+    /// Copilot Free offers only "auto"). Empty: Sokki's default
+    /// (`sokki_engine::llm::default_cli_model`).
+    pub cli_model: String,
+    /// Path of the CLI binary, when Sokki doesn't find it by itself (it
+    /// looks on PATH, in ~/.local/bin, /opt/homebrew/bin, ~/.claude/local,
+    /// nvm's folders and more). Empty: found.
+    pub cli_path: String,
+    /// More Claude Code logins (a second subscription): config folders, as
+    /// in `CLAUDE_CONFIG_DIR`. Sokki finds `~/.claude` and T3 Code's Claude
+    /// instances by itself; when one login is at its usage limit, the next
+    /// one writes. Example: `["~/.claude-work"]`.
+    pub cli_claude_config_dirs: Vec<String>,
     /// Keep the recorded audio for this many days after the note is written.
-    /// 0 deletes it as soon as processing succeeds.
+    /// 0 deletes it as soon as processing succeeds, and the audio of older
+    /// finished meetings too.
     pub keep_audio_days: u32,
+    /// Keep screen video recordings for this many days before deleting them
+    /// automatically. Default: 90. 0 keeps them forever.
+    pub keep_video_days: u32,
+    /// The user's own microphone segments from meetings, kept as sound
+    /// clips with their text in "Deine Daten" (`voice_data`). They serve
+    /// only the sharing choices and the hours shown there; nothing
+    /// recognises a voice from them (10 Dec 2026, a business user's data
+    /// protection agreement; docs/research/privacy-for-business-2026-12.md).
+    pub meeting_clips: MeetingClips,
+    /// When a meeting's sound is deleted after its note, a few seconds of
+    /// each speaker stay this many hours, so the user can still hear who
+    /// speaks while naming them. 0 keeps none. Default 48 (Robin, 10 Dec
+    /// 2026).
+    pub speaker_sample_hours: u32,
+    /// "Nur meine Stimme merken": Sokki keeps no voiceprint of anyone but
+    /// the user. Each meeting's `speakers.json` loses the other speakers'
+    /// embeddings once Sokki has named them, voice profiles keep only the
+    /// user's voice, and no one else's voice can be remembered. Turning it
+    /// on deletes what is kept already. Names and addresses stay.
+    pub only_my_voice: bool,
     /// Offer to record when a meeting app starts using the microphone.
     pub detection_enabled: bool,
     /// When Sokki records a detected call (Zoom, Teams, Google Meet in
-    /// Chrome, Arc, Edge or Brave), post one line into the meeting's chat,
-    /// once per call, from the user's account: that Sokki records, locally,
-    /// and that "stop" in the chat stops and deletes the recording. Uses
-    /// Accessibility (`meeting/chat_notice.rs`).
-    pub chat_notice_enabled: bool,
-    /// After a meeting, send its notes (summary, decisions, action items; no
-    /// transcript) to everyone invited in the calendar, from the user's own
-    /// Apple Mail and in their name. Off by default; the note's "Send to
-    /// everyone" button works either way (`meeting/mail.rs`).
+    /// Chrome, Arc, Edge or Brave): one line in the meeting's chat, once per
+    /// call, from the user's account, that Sokki records, locally, and that
+    /// "stop" in the chat stops and deletes the recording. `ask`: a row top
+    /// right on every recorded call offers to post it; `always`: posted
+    /// without asking; `never` (default, Robin 2026-12-07). Uses Accessibility
+    /// (`meeting/chat_notice.rs`; Robin's picks 2026-12-06/07,
+    /// docs/research/chat-notice-2026-12.md).
+    pub chat_notice: ChatNoticeMode,
+    /// The line posted into the meeting chat, as the user wrote it. Empty:
+    /// Sokki's own line in the app's language (`chat_notice::texts`).
+    pub chat_notice_text: String,
+    /// Name the speakers of a recorded call after who the call app shows
+    /// as speaking: Zoom's active-speaker tile, Google Meet's captions
+    /// (Sokki turns Meet's captions on for this, visible to the user only).
+    /// Uses Accessibility (`meeting/call_speakers.rs`).
+    pub call_names_enabled: bool,
+    /// After a meeting, send its notes (summary, decisions, action items; the
+    /// transcript only as a file, see `mail_transcript`) to everyone who was
+    /// there (named speakers), from the user's own Gmail or Apple Mail and in their name. On by default (Robin,
+    /// 2026-11-25: "summaries sent to everyone is on by default, and can be
+    /// deactivated"); the note's "Send to everyone" button works either way
+    /// (`meeting/mail.rs`).
     pub mail_notes_auto: bool,
+    /// The person set `mail_notes_auto` themselves (Settings). Until then
+    /// the default may change under them; after, never.
+    pub mail_notes_auto_set: bool,
+    /// Also send notes automatically after in-person meetings (no system audio,
+    /// no call app, no video-call link in the calendar, or phone recording).
+    /// Off by default (Robin, 2026-12-01); manual sending always works
+    /// (`meeting/mail.rs`).
+    pub mail_notes_in_person: bool,
+    /// Attach the meeting's transcript to the notes mail as a text file
+    /// ("<title> <date> Transkript.txt"), automatic or by the button. On by
+    /// default (Robin, 2026-11-29: "Das Transkript wäre evtl. auch cool zu
+    /// haben – bei Fathom kriegt man das ja auch. Evtl. als file mit
+    /// angehängt?"). Only the transcript, never the user's own notes
+    /// (`meeting/mail.rs`).
+    pub mail_transcript: bool,
     /// The Gmail address notes are sent from, once Gmail is connected
     /// (Settings › Meetings › Notes by mail). Shown only; the token is in
     /// the Keychain (`meeting/gmail_account.rs`). None: Apple Mail sends.
     pub gmail_address: Option<String>,
-    /// Offer Gmail before Google has reviewed Sokki (test mode: only the
-    /// Google project's test users can connect; everyone else would see
-    /// Google's "Access blocked"). For Robin's test Mac; set by hand in the
-    /// settings file. Off: Apple Mail only, until the review passes
-    /// (`meeting/gmail_account.rs`, `GOOGLE_VERIFIED`).
+    /// Offer Google features whose scope Google hasn't reviewed yet, for
+    /// the project's test users. Gmail passed review on 2026-12-01, Google
+    /// Calendar on 2026-12-15; both show for everyone, so this changes
+    /// nothing today (`meeting/gcal_account.rs`, `CALENDAR_VERIFIED`).
     pub gmail_testing: bool,
+    /// After a Slack huddle, post the summary (with the Sokki line) into the
+    /// huddle's thread as the user, with the transcript as a file. Needs
+    /// "Connect Slack"; connecting turns it on (`meeting/slack.rs`).
+    pub slack_post_huddles: bool,
     /// Accept recordings from the Sokki phone app: direct and end-to-end
     /// encrypted from any network, paired by QR code (`meeting/phone_link.rs`).
     pub phone_link_enabled: bool,
+    /// While a meeting records: say so when the microphone brings no speech
+    /// (muted, wrong device) or a detected call brings no sound, once per
+    /// recording (`meeting/silence.rs`).
+    pub silence_hint_enabled: bool,
+    /// Start a meeting by itself when the user's own voice talks near the
+    /// computer and no call app runs; stop it after two minutes without speech.
+    /// On by default (Robin, 2026-11-26), but it only listens once the
+    /// user's own voice is known (a voice profile named `user_name`). A
+    /// one-line card has an Auto-Start switch that turns this off
+    /// (`meeting/auto.rs`). While it listens, the microphone stays open.
+    pub auto_start_enabled: bool,
+    /// The person set `auto_start_enabled` themselves (the card's switch).
+    /// Until then the default may change under them; after, never.
+    pub auto_start_set: bool,
+    /// Seconds Sokki listens in on a conversation, in memory only, before it
+    /// shows it as a meeting (Robin, 2026-11-26: "Show at 60 s"). A
+    /// conversation that ends sooner is dropped and nothing is kept. At most
+    /// 240.
+    pub auto_start_show_after_s: u32,
+    /// A meeting that started by itself is deleted when its conversation
+    /// lasted less than this many seconds, counted from when Sokki began
+    /// listening in (Robin: "Conversation keeps going for more than 2 mins
+    /// (else drop)").
+    pub auto_start_min_talk_s: u32,
+    /// Before a calendar event with a call link or other people
+    /// (`reminder_lead_s`): a row with "join" (records and opens the call)
+    /// or "record" (`meeting/reminder.rs`). On by default, but it only
+    /// works with the calendar access the person gave (for mail, or with
+    /// this switch); it never asks by itself.
+    pub reminders_enabled: bool,
+    /// How many seconds before the start the reminder comes: 60, 180, 300
+    /// or 600. Default 180 (Robin 2026-12-03: "lass es uns auf 3 min setzen
+    /// per default"). Set on the Workflows page and in Settings › Meetings.
+    pub reminder_lead_s: u32,
+    /// Google accounts whose calendar Sokki reads directly
+    /// (`meeting/gcal_account.rs`; tokens in the Keychain). Empty: none.
+    pub google_calendars: Vec<String>,
+    /// Windows: Sokki reads classic Outlook's calendar
+    /// (`meeting_mail::outlook`). Off until the person connects it in setup
+    /// or Settings › Meetings: Windows asks no permission for it, so this
+    /// switch is that permission.
+    pub outlook_calendar: bool,
+    /// Names of the calendars whose events count as the user's own, as the
+    /// Mac's calendar app shows them. Empty (the default): every calendar
+    /// except other people's calendars shared into the user's account
+    /// (`meeting_mail::calendar::own_events`). Reminders and the meeting's
+    /// guests come only from these.
+    pub own_calendars: Vec<String>,
+    /// Extra email domains treated as `internal` when classifying meeting
+    /// participants (in addition to non-freemail domains derived from
+    /// connected mail/calendar accounts).
+    #[serde(default)]
+    pub internal_domains: Vec<String>,
+    /// Tags set on whole email domains ("everyone @acme.com is a
+    /// customer"): domain -> tags. Asked once when a person gets a tag.
+    #[serde(default)]
+    pub domain_tags: std::collections::BTreeMap<String, Vec<String>>,
+    /// "<domain> <tag>" pairs the user said no to; Sokki doesn't ask again.
+    #[serde(default)]
+    pub domain_tags_declined: Vec<String>,
 }
+
+impl MeetingSettings {
+    /// Effective internal email domains: non-freemail domains derived from
+    /// connected mail/calendar accounts and `user_emails`, plus any domains
+    /// explicitly configured in `internal_domains`.
+    pub fn effective_internal_domains(&self, user_emails: &[String]) -> Vec<String> {
+        let mut accounts = Vec::new();
+        if let Some(a) = &self.gmail_address {
+            accounts.push(a.clone());
+        }
+        accounts.extend(self.google_calendars.iter().cloned());
+        accounts.extend(user_emails.iter().cloned());
+        meeting_core::tags::derive_internal_domains(&accounts, &self.internal_domains)
+    }
+
+    /// Own domains and domain tags, for people's and meetings' tags.
+    pub fn tag_rules(&self, user_emails: &[String]) -> meeting_core::tags::TagRules {
+        meeting_core::tags::TagRules {
+            internal_domains: self.effective_internal_domains(user_emails),
+            domain_tags: self
+                .domain_tags
+                .iter()
+                .filter_map(|(d, t)| {
+                    Some((
+                        meeting_core::tags::normalize_domain(d)?,
+                        meeting_core::tags::normalize_tags(t),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// An Intel Mac build: no built-in language model (llama-server ships only
+/// for Apple silicon), so summaries and dictation cleanup run only through
+/// the person's Claude Code or Codex (docs/research/intel-mac-2026-12.md).
+pub const INTEL_MAC: bool = cfg!(all(target_os = "macos", target_arch = "x86_64"));
 
 impl Default for MeetingSettings {
     fn default() -> Self {
@@ -674,20 +1116,70 @@ impl Default for MeetingSettings {
             user_name: "Ich".to_string(),
             diarization_enabled: true,
             glossary: Vec::new(),
-            summary_enabled: true,
+            // Intel Macs have no built-in model: summaries wait until the
+            // person picks Claude Code or Codex (setup or Modelle).
+            summary_enabled: !INTEL_MAC,
+            coach_enabled: true,
+            coach_profile_prompt: String::new(),
+            coach_profile_prompt_by: String::new(),
+            coach_profile_prompt_at_ms: 0,
+            tasks_prompt: String::new(),
+            tasks_prompt_by: String::new(),
+            tasks_prompt_at_ms: 0,
+            tasks_flags_claude: String::new(),
+            tasks_flags_codex: String::new(),
+            tasks_continue_in: String::new(),
+            tasks_page: true,
+            tasks_since: 0,
+            coach_week_prompt: String::new(),
+            coach_week_prompt_by: String::new(),
+            coach_week_prompt_at_ms: 0,
+            coach_profile_auto: true,
+            coach_profile_model: String::new(),
+            summary_prompt: String::new(),
+            summary_prompt_by: String::new(),
+            summary_prompt_at_ms: 0,
+            name_check: true,
             footer_enabled: true,
             supporter_code: String::new(),
+            supporter_credit: String::new(),
             llm_provider: sokki_engine::llm::DEFAULT_PROVIDER.to_string(),
             cloud_model: String::new(),
             llm_base_url: "http://localhost:11434".to_string(),
-            llm_model: "qwen3.5:9b".to_string(),
+            llm_model: "gemma4:e4b".to_string(),
+            cli_model: String::new(),
+            cli_path: String::new(),
+            cli_claude_config_dirs: Vec::new(),
             keep_audio_days: 0,
+            keep_video_days: 90,
+            meeting_clips: MeetingClips::Days30,
+            speaker_sample_hours: 48,
+            only_my_voice: false,
             detection_enabled: true,
-            chat_notice_enabled: false,
-            mail_notes_auto: false,
+            chat_notice: ChatNoticeMode::Never,
+            chat_notice_text: String::new(),
+            call_names_enabled: true,
+            mail_notes_auto: true,
+            mail_notes_auto_set: false,
+            mail_notes_in_person: false,
+            mail_transcript: true,
             gmail_address: None,
             gmail_testing: false,
+            slack_post_huddles: false,
             phone_link_enabled: false,
+            silence_hint_enabled: true,
+            auto_start_enabled: true,
+            auto_start_set: false,
+            auto_start_show_after_s: 60,
+            auto_start_min_talk_s: 120,
+            reminders_enabled: true,
+            reminder_lead_s: 180,
+            google_calendars: Vec::new(),
+            outlook_calendar: false,
+            own_calendars: Vec::new(),
+            internal_domains: Vec::new(),
+            domain_tags: Default::default(),
+            domain_tags_declined: Vec::new(),
         }
     }
 }
@@ -702,8 +1194,15 @@ impl MeetingSettings {
     }
 }
 
-/// ~/Documents/Sokki.
+/// ~/Documents/Sokki. In test mode `SOKKI_TEST_NOTES_DIR` instead, so a
+/// fresh test install (scripts/test-first-run.sh) never writes into the
+/// developer's own notes folder.
 pub fn default_notes_dir() -> std::path::PathBuf {
+    if crate::test_mic::active() {
+        if let Some(dir) = std::env::var_os("SOKKI_TEST_NOTES_DIR").filter(|d| !d.is_empty()) {
+            return std::path::PathBuf::from(dir);
+        }
+    }
     dirs_home().join("Documents").join("Sokki")
 }
 
@@ -725,19 +1224,38 @@ fn keep_old_notes_folder(meetings: &mut MeetingSettings, old: &std::path::Path) 
 }
 
 fn dirs_home() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    crate::utils::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 fn default_model() -> String {
     "".to_string()
 }
 
-const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 7;
+const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 13;
 
 fn default_custom_words() -> Vec<String> {
     vec!["Sokki".to_string()]
+}
+
+/// Notes to everyone became on by default (schema 8, Robin, 2026-11-25).
+/// Installs from before never recorded whether the person set the switch,
+/// and it was off by default then, so it turns on for everyone once; from
+/// now on a switch the person sets stays as they set it.
+fn notes_mail_on_by_default(m: &mut MeetingSettings) {
+    if !m.mail_notes_auto_set {
+        m.mail_notes_auto = true;
+    }
+}
+
+/// Auto start became on by default (schema 12, Robin, 2026-11-26: "Activate
+/// it by default for all users"). 0.2.17–0.2.19 stored the old default
+/// (off) for everyone and never recorded who set it; the card could only
+/// turn it off where it was on, which was Robin's Mac alone. So it turns on
+/// for everyone once; from now on a switch the person sets stays as set.
+fn auto_start_on_by_default(m: &mut MeetingSettings) {
+    if !m.auto_start_set {
+        m.auto_start_enabled = true;
+    }
 }
 
 fn default_settings_schema_version() -> u32 {
@@ -746,6 +1264,145 @@ fn default_settings_schema_version() -> u32 {
 
 fn default_hold_threshold_ms() -> u64 {
     300
+}
+
+fn default_learn_words() -> bool {
+    true
+}
+
+/// On on the Mac (Robin, 26.11.2026). Off on Windows until Robin decides:
+/// a log of what is typed, on by default on an office PC, is a different
+/// matter for its owner's company than on one's own Mac.
+fn default_keep_what_i_write() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// "Keep what I write" became on by default (schema 9, Robin, 2026-11-26:
+/// "All data stays on the mac ... this data helps us learn"). It shipped
+/// off a day earlier, so it turns on once for everyone; a switch set after
+/// that stays as set. Word learning turns off once until the words it would
+/// learn have been checked on real writing.
+fn default_true() -> bool {
+    true
+}
+
+fn default_dictation_cleanup_enabled() -> bool {
+    true
+}
+
+/// Schema 10 (26.11.2026): Robin wants the dictation cleanup on by default.
+/// It shipped off, behind a switch few had found, so it turns on once for
+/// everyone; a switch set after that stays as set.
+fn cleanup_on_by_default(settings: &mut AppSettings) {
+    settings.dictation_cleanup_enabled = true;
+}
+
+fn journal_on_by_default(settings: &mut AppSettings) {
+    settings.keep_what_i_write = default_keep_what_i_write();
+    settings.learn_words = false;
+}
+
+/// Word learning became on by default (schema 11, Robin, 2026-11-26:
+/// "Wörter lernen sollte by default an sein"). Schema 9 had turned it off
+/// for everyone a few hours earlier, so it turns on once; a switch set
+/// after that stays as set.
+fn learning_on_by_default(settings: &mut AppSettings) {
+    settings.learn_words = true;
+}
+
+/// Autocorrect and learning words while typing became on by default
+/// (schema 13, Robin, 2026-12-02: "per default bei allen Nutzern an"). Both
+/// were off by default and nobody's choice was recorded, so they turn on once
+/// for everyone; from now on a switch the person sets stays as set.
+fn autocorrect_on_by_default(settings: &mut AppSettings) {
+    settings.autocorrect_enabled = true;
+    settings.autocorrect_add_words = true;
+}
+
+/// One abbreviation: `short` is written out as `long` while typing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Type)]
+pub struct Abbreviation {
+    /// What the user types, e.g. "eig".
+    pub short: String,
+    /// What Sokki writes instead, e.g. "eigentlich".
+    pub long: String,
+}
+
+/// How Sokki writes English words while typing.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum EnglishSpelling {
+    /// "organize", "artifact": British spellings are rewritten.
+    American,
+    /// "organise", "artefact": American spellings are rewritten.
+    British,
+    /// Both left as typed.
+    Both,
+}
+
+/// A typo Sokki fixes while typing: `typed` is written as `fix`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Type)]
+pub struct TypoFix {
+    /// What the user types, e.g. "definately".
+    pub typed: String,
+    /// What Sokki writes instead, e.g. "definitely".
+    pub fix: String,
+}
+
+/// One "heard as" form of a word.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Type)]
+pub struct HeardAs {
+    /// What the speech model writes, e.g. "Fassel".
+    pub heard: String,
+    /// The word meant, e.g. "Vercel".
+    pub word: String,
+    /// "hear_test" (Sokki spoke a learned word to itself), "dictionary" (the
+    /// same for a Wörterbuch word, also those the word judge added) or
+    /// "correction" (the user fixed a dictation), "name_check" (the
+    /// summary's model corrected a name it isn't a word for, e.g.
+    /// "calendarly" → "Calendly") or "name_hint" (the same for a real word,
+    /// e.g. "lantern" → "Lanternly": never replaced, only named to the
+    /// summary's model as a confusion to watch for).
+    pub source: String,
+    /// The meeting the pair was learned from (its title), for the
+    /// Wörterbuch. None for the other sources.
+    #[serde(default)]
+    pub meeting: Option<String>,
+}
+
+impl AppSettings {
+    /// Whether the post-processing key (⌥⇧Space) is registered: for Post
+    /// Process, or for writing mode (beta, macOS).
+    pub fn post_process_key_on(&self) -> bool {
+        self.post_process_enabled || (cfg!(target_os = "macos") && self.writing_beta)
+    }
+
+    /// "Heard as" pairs for dictation.
+    pub fn heard_as_pairs(&self) -> Vec<(String, String)> {
+        self.vocabulary_heard_as
+            .iter()
+            .filter(|h| h.source != "name_hint")
+            .map(|h| (h.heard.clone(), h.word.clone()))
+            .collect()
+    }
+
+    /// Every word dictation and summaries should spell right: the
+    /// Advanced list, Vocabulary, and learned words.
+    pub fn all_vocabulary(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for w in self
+            .custom_words
+            .iter()
+            .chain(&self.meetings.glossary)
+            .chain(&self.vocabulary_learned)
+        {
+            let w = w.trim();
+            if !w.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+                out.push(w.to_string());
+            }
+        }
+        out
+    }
 }
 
 fn default_always_on_microphone() -> bool {
@@ -840,9 +1497,12 @@ fn default_paste_delay_after_ms() -> u64 {
     // Linux apps fetch the pasted text from Sokki only when they handle the
     // key, so restoring the old clipboard too soon pastes the old content
     // (#502). Only new installs get this; existing settings keep their value.
-    #[cfg(target_os = "linux")]
+    // Windows too: on a slow PC Notepad read the clipboard after 60 ms had
+    // passed and pasted the old content (GitHub runner, 2026-12-10,
+    // `scripts/windows/e2e.ps1`).
+    #[cfg(any(target_os = "linux", windows))]
     return 500;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     return 60;
 }
 
@@ -874,15 +1534,54 @@ fn default_post_process_enabled() -> bool {
     false
 }
 
+/// The OS language, read once. Every [`get_settings`] builds the defaults,
+/// and on the Mac reading the locale (`CFLocaleCopyPreferredLanguages`)
+/// leaves an autoreleased array of all preferred languages behind, which a
+/// Rust thread never frees. The auto-meeting listener read the settings for
+/// every audio chunk, ~140 times a second: the app grew 8.5 MB a minute, was
+/// at 6 GB after a night, and memguard quit it as a meeting stopped
+/// (18.12.2026).
 fn default_app_language() -> String {
-    tauri_plugin_os::locale()
-        .map(|l| l.replace('_', "-"))
-        .unwrap_or_else(|| "en".to_string())
+    // The Mac only: there the read leaks (above), so it is cached; a Mac
+    // language changed while Sokki runs counts from the next start. Elsewhere
+    // it still reaches the defaults at once.
+    #[cfg(target_os = "macos")]
+    {
+        static LANGUAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if let Some(language) = LANGUAGE.get() {
+            return language.clone();
+        }
+        // Kept only once a read worked; a failed read is tried again.
+        match read_os_language() {
+            Some(language) => LANGUAGE.get_or_init(|| language).clone(),
+            None => "en".to_string(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_os_language().unwrap_or_else(|| "en".to_string())
+    }
+}
+
+/// The OS language, in an autorelease pool on the Mac so nothing the
+/// locale read leaves behind outlives the call, on any thread.
+fn read_os_language() -> Option<String> {
+    let read = || tauri_plugin_os::locale().map(|l| l.replace('_', "-"));
+    #[cfg(target_os = "macos")]
+    {
+        sokki_journal::mac::with_pool(read)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read()
+    }
 }
 
 fn default_show_tray_icon() -> bool {
-    // Sokki has no menu bar icon: the recording pill shows what's going on.
-    false
+    // Sokki has no menu bar icon on the Mac: the recording pill shows what's
+    // going on. On Windows the tray is how a background app comes back, and
+    // setup says "Sokki's in your system tray now" (runner, 10.12.2026).
+    cfg!(target_os = "windows")
 }
 
 fn default_post_process_provider_id() -> String {
@@ -1213,6 +1912,13 @@ pub fn get_default_settings() -> AppSettings {
         debug_mode: false,
         log_level: default_log_level(),
         custom_words: default_custom_words(),
+        keep_what_i_write: default_keep_what_i_write(),
+        journal_excluded_apps: Vec::new(),
+        learn_words: default_learn_words(),
+        vocabulary_learned: Vec::new(),
+        vocabulary_heard_as: Vec::new(),
+        vocabulary_rejected: Vec::new(),
+        learn_words_last_run: 0,
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
         history_limit: default_history_limit(),
@@ -1233,6 +1939,8 @@ pub fn get_default_settings() -> AppSettings {
         app_language: default_app_language(),
         theme: default_theme(),
         experimental_enabled: false,
+        writing_beta: false,
+        writing_beta_claude: false,
         lazy_stream_close: false,
         airpods_mode: false,
         keyboard_implementation: KeyboardImplementation::default(),
@@ -1243,8 +1951,14 @@ pub fn get_default_settings() -> AppSettings {
         typing_tool: default_typing_tool(),
         external_script_path: None,
         filler_word_removal_enabled: default_filler_word_removal_enabled(),
-        dictation_cleanup_enabled: false,
-        autocorrect_enabled: false,
+        dictation_cleanup_enabled: default_dictation_cleanup_enabled(),
+        dictation_cleanup_cli: false,
+        dictation_cleanup_cli_model: String::new(),
+        autocorrect_enabled: true,
+        autocorrect_add_words: true,
+        abbreviations: Vec::new(),
+        english_spelling: None,
+        typo_fixes: Vec::new(),
         custom_filler_words: None,
         chinese_script: default_chinese_script(),
         transcribe_accelerator: TranscribeAcceleratorSetting::default(),
@@ -1257,6 +1971,8 @@ pub fn get_default_settings() -> AppSettings {
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
         meetings: MeetingSettings::default(),
+        notes_space_dir: None,
+        notes_space_imported: Vec::new(),
     }
 }
 
@@ -1302,16 +2018,41 @@ impl AppSettings {
 /// Startup entry point. Same load-or-create/salvage/migrate behavior as
 /// `get_settings`; kept as a named alias for call-site clarity, plus a
 /// one-time debug dump of the loaded settings.
-pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
+pub fn load_or_create_app_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
     let settings = get_settings(app);
     debug!("Loaded settings: {:?}", settings);
     settings
 }
 
-pub fn get_settings(app: &AppHandle) -> AppSettings {
-    let store = app
-        .store(crate::portable::store_path(SETTINGS_STORE_PATH))
-        .expect("Failed to initialize store");
+/// The settings last read or written, for when the store can't be reached.
+static LAST_GOOD: Mutex<Option<AppSettings>> = Mutex::new(None);
+
+fn remember_last_good(settings: &AppSettings) {
+    if let Ok(mut last) = LAST_GOOD.lock() {
+        *last = Some(settings.clone());
+    }
+}
+
+/// The settings store, or `None` when it can't be reached. That happens
+/// while the app quits: Tauri's `cleanup_before_exit` empties the resource
+/// table, and a background thread that reads settings a moment later gets
+/// `BadResourceId`. Until 3 Dec 2026 that was an `expect` that panicked on
+/// every quit and update restart (the daily `src/settings.rs` crash reports).
+fn settings_store<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Store<R>>> {
+    match app.store(crate::portable::store_path(SETTINGS_STORE_PATH)) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            warn!("Settings store unavailable ({e}); using the last known settings");
+            None
+        }
+    }
+}
+
+pub fn get_settings<R: Runtime>(app: &AppHandle<R>) -> AppSettings {
+    let Some(store) = settings_store(app) else {
+        let last = LAST_GOOD.lock().ok().and_then(|last| last.clone());
+        return last.unwrap_or_else(get_default_settings);
+    };
 
     // Settings reads also persist one-time migrations. Migration helpers are
     // idempotent, so this converges after the first read of an older store.
@@ -1338,8 +2079,11 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
             }
         }
 
-        if updated {
-            store.set("settings", serde_json::to_value(&settings).unwrap());
+        // A setting added since this store was written goes into the file
+        // too, so `sokki config` (scripts/sokki) finds and changes every one.
+        let full = serde_json::to_value(&settings).unwrap();
+        if updated || full != settings_value {
+            store.set("settings", full);
         }
 
         settings
@@ -1353,6 +2097,7 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         store.set("settings", serde_json::to_value(&settings).unwrap());
     }
 
+    remember_last_good(&settings);
     settings
 }
 
@@ -1395,8 +2140,9 @@ fn salvage_settings(stored: &serde_json::Value) -> AppSettings {
 }
 
 /// Sokki runs its default language model itself now. Whoever still has the
-/// old default (Qwen 3.5 9B through Ollama) moves to the same model built
-/// in; a different Ollama model or server stays as it is.
+/// old default (Qwen 3.5 9B through Ollama) moves to the built-in model
+/// (Gemma 4 E4B since 25.11.2026); a different Ollama model or server stays
+/// as it is.
 fn move_default_ollama_to_builtin(m: &mut MeetingSettings) {
     let old_default = m.llm_provider == "local"
         && m.llm_model == "qwen3.5:9b"
@@ -1522,6 +2268,21 @@ fn apply_settings_migrations(
         updated = true;
     }
 
+    // One-time chat notice migration: the switch `chat_notice_enabled` (off
+    // by default) became a choice, still off by default (Robin, 2026-12-06/07).
+    // Someone who had turned it on keeps posting without being asked.
+    let meetings_value = settings_value.get("meetings");
+    if meetings_value.is_some_and(|m| m.get("chat_notice").is_none()) {
+        if meetings_value
+            .and_then(|m| m.get("chat_notice_enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            settings.meetings.chat_notice = ChatNoticeMode::Always;
+        }
+        updated = true;
+    }
+
     let stored_schema_version = settings_value
         .get("settings_schema_version")
         .and_then(|v| v.as_u64())
@@ -1588,6 +2349,36 @@ fn apply_settings_migrations(
     if stored_schema_version < 7 {
         #[cfg(target_os = "macos")]
         move_old_meeting_shortcut_default(&mut settings.bindings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 8 {
+        notes_mail_on_by_default(&mut settings.meetings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 9 {
+        journal_on_by_default(settings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 10 {
+        cleanup_on_by_default(settings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 11 {
+        learning_on_by_default(settings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 12 {
+        auto_start_on_by_default(&mut settings.meetings);
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+    if stored_schema_version < 13 {
+        autocorrect_on_by_default(settings);
         settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
         updated = true;
     }
@@ -1733,11 +2524,11 @@ pub fn update_checks_effectively_enabled(settings: &AppSettings) -> bool {
     settings.update_checks_enabled && !update_checks_forced_disabled()
 }
 
-pub fn write_settings(app: &AppHandle, settings: AppSettings) {
-    let store = app
-        .store(crate::portable::store_path(SETTINGS_STORE_PATH))
-        .expect("Failed to initialize store");
-
+pub fn write_settings<R: Runtime>(app: &AppHandle<R>, settings: AppSettings) {
+    remember_last_good(&settings);
+    let Some(store) = settings_store(app) else {
+        return;
+    };
     store.set("settings", serde_json::to_value(&settings).unwrap());
 }
 
@@ -1768,6 +2559,238 @@ pub fn get_recording_retention_period(app: &AppHandle) -> RecordingRetentionPeri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Building the defaults (every `get_settings` does) on a thread without
+    /// an autorelease pool leaves nothing behind. Until 18.12.2026 each build
+    /// read the Mac's locale and leaked ~1 KB of it; the auto-meeting
+    /// listener did that ~140 times a second and the app reached 6 GB.
+    ///
+    /// The footprint is the whole process's, so the measuring runs in a
+    /// process of its own: this test binary started again with only
+    /// [`defaults_leak_probe`], so tests running in parallel can't move it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn building_the_defaults_leaks_no_memory() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "settings::tests::defaults_leak_probe",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SOKKI_LEAK_PROBE", "1")
+            .output()
+            .expect("probe ran");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "probe failed: {stdout}\n{stderr}");
+        let grew: u64 = stdout
+            .lines()
+            .find_map(|l| l.split("LEAK_PROBE_BYTES=").nth(1))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("probe printed no result: {stdout}\n{stderr}"));
+        // Leaking, 20 000 builds grew it by ~20 MB.
+        assert!(
+            grew < 5 * 1024 * 1024,
+            "20 000 settings builds grew the process by {} MB",
+            grew / (1024 * 1024)
+        );
+    }
+
+    /// The measuring half of [`building_the_defaults_leaks_no_memory`]; runs
+    /// only when that test starts it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn defaults_leak_probe() {
+        if std::env::var_os("SOKKI_LEAK_PROBE").is_none() {
+            return;
+        }
+        fn footprint() -> u64 {
+            unsafe {
+                let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+                let r = libc::proc_pid_rusage(
+                    std::process::id() as i32,
+                    libc::RUSAGE_INFO_V4,
+                    &mut info as *mut _ as *mut libc::rusage_info_t,
+                );
+                assert_eq!(r, 0, "footprint readable");
+                info.ri_phys_footprint
+            }
+        }
+        // A thread of its own, like the listener: no pool ever drains there.
+        let grew = std::thread::spawn(|| {
+            let _ = get_default_settings(); // first build: one-time setup
+            let before = footprint();
+            for _ in 0..20_000 {
+                std::hint::black_box(get_default_settings());
+                // The read itself, past the cache: its pool must free what
+                // the locale read leaves behind.
+                std::hint::black_box(read_os_language());
+            }
+            footprint().saturating_sub(before)
+        })
+        .join()
+        .expect("thread");
+        println!("LEAK_PROBE_BYTES={grew}");
+    }
+
+    /// A store from 0.2.14 (schema 8, journal off, learning on).
+    fn v8_store(keep: bool, learn: bool) -> (AppSettings, serde_json::Value) {
+        let mut settings = get_default_settings();
+        settings.settings_schema_version = 8;
+        settings.keep_what_i_write = keep;
+        settings.learn_words = learn;
+        let raw = serde_json::to_value(&settings).unwrap();
+        (serde_json::from_value(raw.clone()).unwrap(), raw)
+    }
+
+    #[test]
+    fn journal_and_learning_turn_on_once() {
+        let (mut s, raw) = v8_store(false, false);
+        assert!(apply_settings_migrations(&mut s, &raw));
+        assert!(s.keep_what_i_write, "the journal turns on");
+        assert!(s.learn_words, "learning turns on");
+        assert_eq!(s.settings_schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
+
+        // 0.2.16 and 0.2.17 (schemas 9, 10) had learning off: it turns on.
+        for version in [9, 10] {
+            let mut old = get_default_settings();
+            old.settings_schema_version = version;
+            old.learn_words = false;
+            let raw = serde_json::to_value(&old).unwrap();
+            assert!(apply_settings_migrations(&mut old, &raw));
+            assert!(old.learn_words, "schema {version}");
+        }
+
+        // Switched off afterwards: both stay off on the next start.
+        s.keep_what_i_write = false;
+        s.learn_words = false;
+        let raw = serde_json::to_value(&s).unwrap();
+        apply_settings_migrations(&mut s, &raw);
+        assert!(
+            !s.keep_what_i_write && !s.learn_words,
+            "switches set after that stay"
+        );
+
+        let new = get_default_settings();
+        assert!(new.keep_what_i_write && new.learn_words, "new installs");
+        let empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.keep_what_i_write && empty.learn_words, "missing keys");
+    }
+
+    #[test]
+    fn dictation_cleanup_turns_on_once() {
+        let mut settings = get_default_settings();
+        settings.settings_schema_version = 9;
+        settings.dictation_cleanup_enabled = false;
+        let raw = serde_json::to_value(&settings).unwrap();
+        let mut s: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+        assert!(apply_settings_migrations(&mut s, &raw));
+        assert!(s.dictation_cleanup_enabled, "turns on once");
+        assert_eq!(s.settings_schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
+
+        // Switched off afterwards: stays off on the next start.
+        s.dictation_cleanup_enabled = false;
+        let raw = serde_json::to_value(&s).unwrap();
+        apply_settings_migrations(&mut s, &raw);
+        assert!(
+            !s.dictation_cleanup_enabled,
+            "a switch set after that stays"
+        );
+
+        assert!(
+            get_default_settings().dictation_cleanup_enabled,
+            "new installs"
+        );
+        let empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.dictation_cleanup_enabled, "missing key");
+    }
+
+    #[test]
+    fn notes_mail_turns_on_once_unless_the_person_set_it() {
+        let mut m = MeetingSettings {
+            mail_notes_auto: false,
+            ..MeetingSettings::default()
+        };
+        notes_mail_on_by_default(&mut m);
+        assert!(m.mail_notes_auto, "an untouched switch turns on");
+        let mut off = MeetingSettings {
+            mail_notes_auto: false,
+            mail_notes_auto_set: true,
+            ..MeetingSettings::default()
+        };
+        notes_mail_on_by_default(&mut off);
+        assert!(!off.mail_notes_auto, "a switch the person set stays off");
+        assert!(
+            MeetingSettings::default().mail_notes_auto,
+            "new installs: on"
+        );
+    }
+
+    #[test]
+    fn an_older_settings_file_attaches_the_transcript() {
+        let m: MeetingSettings =
+            serde_json::from_str(r#"{"mail_notes_auto": true}"#).expect("parses");
+        assert!(m.mail_transcript);
+        assert!(!m.mail_notes_in_person);
+    }
+
+    #[test]
+    fn settings_round_trip_unchanged() {
+        // get_settings writes the store whenever the parsed settings differ
+        // from it; a lossy round trip would write on every read.
+        let once = serde_json::to_value(get_default_settings()).unwrap();
+        let parsed: AppSettings = serde_json::from_value(once.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), once);
+    }
+
+    #[test]
+    fn autocorrect_and_learning_turn_on_once() {
+        let mut s = AppSettings {
+            autocorrect_enabled: false,
+            autocorrect_add_words: false,
+            ..get_default_settings()
+        };
+        let mut raw = serde_json::to_value(&s).unwrap();
+        raw["settings_schema_version"] = serde_json::json!(12);
+        assert!(apply_settings_migrations(&mut s, &raw));
+        assert!(
+            s.autocorrect_enabled && s.autocorrect_add_words,
+            "schema 12 turns on"
+        );
+        s.autocorrect_enabled = false;
+        let raw = serde_json::to_value(&s).unwrap();
+        apply_settings_migrations(&mut s, &raw);
+        assert!(!s.autocorrect_enabled, "a switch set after that stays off");
+        let fresh = get_default_settings();
+        assert!(
+            fresh.autocorrect_enabled && fresh.autocorrect_add_words,
+            "new installs: on"
+        );
+    }
+
+    #[test]
+    fn auto_start_turns_on_once_unless_the_person_set_it() {
+        let mut m = MeetingSettings {
+            auto_start_enabled: false,
+            ..MeetingSettings::default()
+        };
+        auto_start_on_by_default(&mut m);
+        assert!(m.auto_start_enabled, "the old stored default turns on");
+        let mut off = MeetingSettings {
+            auto_start_enabled: false,
+            auto_start_set: true,
+            ..MeetingSettings::default()
+        };
+        auto_start_on_by_default(&mut off);
+        assert!(!off.auto_start_enabled, "a switch the person set stays off");
+        assert!(
+            MeetingSettings::default().auto_start_enabled,
+            "new installs: on"
+        );
+    }
 
     #[test]
     fn meeting_settings_from_before_the_correction_was_removed_load() {
@@ -2088,8 +3111,10 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn the_old_ollama_default_moves_to_the_built_in_model() {
+        // The old default as stored: Qwen 3.5 9B through Ollama.
         let ollama = MeetingSettings {
             llm_provider: "local".into(),
+            llm_model: "qwen3.5:9b".into(),
             ..Default::default()
         };
         let mut m = ollama.clone();
@@ -2334,6 +3359,36 @@ mod tests {
             settings.shortcut_activation,
             ShortcutActivation::HoldOrToggle
         );
+    }
+
+    /// The chat notice switch (off by default) became a choice, still off by
+    /// default (2026-12-06/07); whoever had it on keeps posting unasked.
+    #[test]
+    fn chat_notice_migration_keeps_an_enabled_notice_unasked() {
+        let mut on = get_default_settings();
+        let raw = serde_json::json!({ "meetings": { "chat_notice_enabled": true } });
+        assert!(apply_settings_migrations(&mut on, &raw));
+        assert_eq!(on.meetings.chat_notice, ChatNoticeMode::Always);
+
+        let mut off = get_default_settings();
+        let raw = serde_json::json!({ "meetings": { "chat_notice_enabled": false } });
+        assert!(apply_settings_migrations(&mut off, &raw));
+        assert_eq!(off.meetings.chat_notice, ChatNoticeMode::Never);
+
+        // Chosen since: kept.
+        let mut chosen = get_default_settings();
+        chosen.meetings.chat_notice = ChatNoticeMode::Ask;
+        let raw = serde_json::json!({
+            "meetings": { "chat_notice": "ask", "chat_notice_enabled": true }
+        });
+        apply_settings_migrations(&mut chosen, &raw);
+        assert_eq!(chosen.meetings.chat_notice, ChatNoticeMode::Ask);
+        // Off by default (Robin, 2026-12-07).
+        assert_eq!(
+            get_default_settings().meetings.chat_notice,
+            ChatNoticeMode::Never
+        );
+        assert_eq!(ChatNoticeMode::default(), ChatNoticeMode::Never);
     }
 
     #[test]
@@ -2586,5 +3641,76 @@ mod tests {
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "two default bindings share a key");
+    }
+
+    #[test]
+    fn keep_video_days_defaults_to_90_and_loads_from_older_stores() {
+        assert_eq!(MeetingSettings::default().keep_video_days, 90);
+        let loaded: MeetingSettings = serde_json::from_value(serde_json::json!({
+            "keep_audio_days": 7
+        }))
+        .unwrap();
+        assert_eq!(loaded.keep_audio_days, 7);
+        assert_eq!(loaded.keep_video_days, 90);
+        assert_eq!(loaded.meeting_clips, MeetingClips::Days30);
+        assert_eq!(loaded.speaker_sample_hours, 48);
+        assert!(!loaded.only_my_voice);
+        let strict: MeetingSettings = serde_json::from_value(serde_json::json!({
+            "meeting_clips": "none", "only_my_voice": true
+        }))
+        .unwrap();
+        assert_eq!(strict.meeting_clips, MeetingClips::None);
+        assert!(strict.only_my_voice);
+    }
+
+    /// Quitting empties Tauri's resource table (`cleanup_before_exit`), and a
+    /// background thread (the config watcher, a worker) that reads settings a
+    /// moment later can no longer reach the store. That panicked on every quit
+    /// and update restart until 3 Dec 2026; now it gets the last good settings
+    /// and a write is dropped.
+    #[test]
+    fn settings_survive_the_store_vanishing_at_quit() {
+        use tauri::Manager;
+        let identifier = format!("org.sokki.unit-test.settings-quit-{}", std::process::id());
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier = identifier;
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(context)
+            .expect("mock app builds");
+        let handle = app.handle().clone();
+        let data_dir = handle
+            .path()
+            .app_data_dir()
+            .expect("mock app has a data dir");
+
+        let mut settings = get_settings(&handle);
+        settings.history_limit = 11;
+        write_settings(&handle, settings);
+        assert_eq!(get_settings(&handle).history_limit, 11);
+
+        // What quitting does while background threads still run.
+        handle.cleanup_before_exit();
+
+        let after =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| get_settings(&handle)));
+        let after = after.expect("reading settings while quitting must not panic");
+        assert_eq!(
+            after.history_limit, 11,
+            "the last good settings, not defaults"
+        );
+
+        let mut changed = after.clone();
+        changed.history_limit = 12;
+        let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_settings(&handle, changed)
+        }));
+        assert!(
+            wrote.is_ok(),
+            "writing settings while quitting must not panic"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

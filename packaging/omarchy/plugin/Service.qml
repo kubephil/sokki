@@ -12,7 +12,7 @@ import "Model.js" as Model
 // of its own while idle.
 //
 // No `sokki` on PATH, or a daemon that is down, means a quiet state: the
-// widget shows nothing.
+// widget shows a dimmed microphone.
 Item {
   id: root
 
@@ -37,6 +37,8 @@ Item {
 
   property var notes: []
   property bool notesLoaded: false
+  // The newest dictations (`sokki history`), for the panel.
+  property var dictations: []
   // Speakers of the newest finished meeting who still have a placeholder
   // name and a voice sample: the panel asks who they were, once.
   property string speakersMeeting: ""
@@ -58,6 +60,9 @@ Item {
   property bool quietPanel: false
   // The panel opened itself for the current question.
   property bool promptedThisAsk: false
+  // The title of the notification that asked, to take it away once the
+  // question is answered another way (a key, the bar, the CLI) or times out.
+  property string askNotification: ""
   // The shell can show a panel without it taking the keyboard and the next
   // click (`yielding`, Omarchy 4.x after 4.0); the widget sets this. Without
   // it, a panel that opens by itself swallows the click meant for the call
@@ -119,6 +124,31 @@ Item {
     notesProcess.running = true
   }
 
+  // A refresh asked for while one runs (a dictation ending as the panel
+  // opens) runs right after it, so the newest is never missed.
+  property bool dictationsStale: false
+  function refreshDictations() {
+    if (!connected) return
+    if (historyProcess.running) { dictationsStale = true; return }
+    dictationsStale = false
+    historyProcess.running = true
+  }
+
+  // A dictation from the panel goes to the clipboard, as Superwhisper's
+  // history does; Super + V pastes it.
+  function copyDictation(text) {
+    if (text) run(["sh", "-c", 'printf %s "$1" | wl-copy', "sokki-copy", String(text)])
+  }
+
+  // Sokki's settings window, floating as Omarchy's own TUIs (the app-id
+  // TUI.float has Omarchy's floating rule); an Omarchy without
+  // omarchy-launch-tui gets the file in its editor.
+  function openSettings() {
+    run(["sh", "-c", 'if command -v omarchy-launch-tui >/dev/null; then ' +
+      'exec omarchy-launch-tui --app-id=TUI.float --title=Sokki sokki settings; fi; ' +
+      'omarchy-launch-editor "$HOME/.config/sokki/sokki.toml" && sokki reload'])
+  }
+
   // Open the panel, or bring it forward if it is showing quietly. Bound to
   // a key, this is how the prompt is answered from the keyboard.
   function togglePanel() {
@@ -142,8 +172,16 @@ Item {
     if (shell && panelOpen) shell.hide(pluginId)
   }
 
+  // As Sokki, with its icon, where the sender knows those flags (4.0 has
+  // --app-name, 4.5 also --icon; unknown flags are an error). Unnamed, a card
+  // counts as Omarchy's own: it breaks through Do Not Disturb and is dropped
+  // instead of kept in the history when silenced.
   function notify(args) {
-    run(["omarchy-notification-send"].concat(args))
+    run(["sh", "-c",
+      's=$(command -v omarchy-notification-send) || exit 1; ' +
+      'if ! grep -q -- --app-name "$s"; then exec "$s" "$@"; ' +
+      'elif grep -q -- --icon "$s"; then exec "$s" --app-name Sokki -i sokki "$@"; ' +
+      'else exec "$s" --app-name Sokki "$@"; fi', "sokki-notify"].concat(args))
   }
 
   // ------------------------------------------------------------ events
@@ -158,6 +196,7 @@ Item {
       if (!connected) {
         connected = true
         refreshNotes()
+        refreshDictations()
       }
       transition(was, event.state)
     } else if (event.kind === "offline") {
@@ -184,8 +223,12 @@ Item {
       // Answered or timed out: a panel that opened only to ask goes away.
       if (promptedThisAsk && quietPanel) closePanel()
       promptedThisAsk = false
+      if (askNotification) run(["omarchy-notification-dismiss", askNotification])
+      askNotification = ""
     }
     if (was.processing && !next.processing) refreshNotes()
+    // A dictation was delivered (or dropped): the history has its newest.
+    if (was.dictation === "transcribing" && next.dictation !== "transcribing") refreshDictations()
   }
 
   function ask() {
@@ -202,8 +245,9 @@ Item {
     // bar): ask in a notification. The bar icon still pulses, and the panel
     // key answers too.
     var seconds = Math.max(5, Model.secondsLeft(current.expiresMs, Date.now()))
+    askNotification = strings.t("prompt.title")
     notify(["-u", "normal", "-g", Model.GLYPH.microphone, "-t", String(seconds * 1000),
-      strings.t("prompt.title"), strings.t("prompt.body").arg(current.app || strings.t("prompt.anApp")),
+      askNotification, strings.t("prompt.body").arg(current.app || strings.t("prompt.anApp")),
       "--action", strings.t("prompt.record"), "sokki", "meeting", "record",
       "--action", strings.t("prompt.notNow"), "sokki", "meeting", "dismiss"])
   }
@@ -281,6 +325,19 @@ Item {
   }
 
   Process {
+    id: historyProcess
+    command: ["sokki", "history", "-n", "3", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var parsed = Model.parseDictations(text)
+        if (parsed !== null) root.dictations = parsed
+      }
+    }
+    onExited: if (root.dictationsStale) Qt.callLater(root.refreshDictations)
+  }
+
+  Process {
     id: speakersProcess
     property string meeting: ""
     stdout: StdioCollector {
@@ -306,11 +363,15 @@ Item {
     if (panelOpen) {
       now = Date.now()
       refreshNotes()
+      refreshDictations()
     } else {
       quietPanel = false
       lastError = ""
     }
   }
+
+  // The light along the bottom edge (or the pill) while dictating.
+  Glow { service: root }
 
   ShellIpc {
     target: root.pluginId

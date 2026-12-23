@@ -10,6 +10,7 @@ import {
   useSummaryModel,
 } from "@/hooks/useSummaryModel";
 import { useMeetingStore } from "@/stores/meetingStore";
+import { LiveName } from "./OwnNotes";
 
 /** The sample call's length (resources/sample-meeting/call.flac). */
 export const SAMPLE_SECONDS = 120;
@@ -22,7 +23,7 @@ const clock = (s: number) =>
 export const SampleTag: React.FC = () => {
   const { t } = useTranslation();
   return (
-    <span className="shrink-0 self-start rounded-md bg-logo-primary/20 px-[7px] py-[3px] font-sans text-[11px] font-semibold uppercase tracking-[0.04em] text-logo-primary">
+    <span className="shrink-0 self-start rounded-md bg-logo-primary/20 px-[7px] py-[3px] font-sans text-[11px] font-semibold uppercase tracking-[0.04em] text-accent-ink">
       {t("meetings.sample.tag")}
     </span>
   );
@@ -120,9 +121,12 @@ export const SampleCard: React.FC<{
       </div>
       {wait}
       <div className="flex flex-wrap items-center gap-3">
+        {/* Playable without a summary model: the call and its transcript
+            are the introduction; the summary follows once a model is in
+            (Robin, 3.12.2026). */}
         <Button
           variant="primary"
-          disabled={!ready || starting}
+          disabled={starting}
           onClick={() => void play()}
           className="inline-flex items-center gap-2"
         >
@@ -133,7 +137,7 @@ export const SampleCard: React.FC<{
           {t("meetings.sample.length")}
         </span>
       </div>
-      {error && <p className="m-0 text-xs text-red-500 select-text">{error}</p>}
+      {error && <p className="m-0 text-xs text-error select-text">{error}</p>}
       <p className="m-0 border-t border-line pt-3 text-[12px] text-ink-3">
         {t("meetings.notesWhen")}
       </p>
@@ -154,7 +158,7 @@ export const LiveTranscript: React.FC<{ record: MeetingRecord }> = ({
   useEffect(() => {
     let live = true;
     const read = () =>
-      void commands.meetingLiveTranscript().then((l) => {
+      void commands.meetingLiveTranscript(record.id).then((l) => {
         if (live) setLines(l);
       });
     read();
@@ -215,7 +219,9 @@ export const LiveTranscript: React.FC<{ record: MeetingRecord }> = ({
         ) : (
           lines.map((l, i) => (
             <div key={i} className="sokki-live-line">
-              <span className="text-ink-3">[{clock(l.start_s)}]</span> {l.text}
+              <span className="text-ink-3">[{clock(l.start_s)}]</span>{" "}
+              {l.speaker && <LiveName speaker={l.speaker} changed={false} />}
+              {l.text}
             </div>
           ))
         )}

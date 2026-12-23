@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS donations (
   PRIMARY KEY (id, clip)
 );
 
+-- The donations whose audio is Ogg Opus (<id>/<clip>.opus): "Also the
+-- sound of my dictations" (since 5 Dec 2026). Every other donation with
+-- audio is FLAC (<id>/<clip>.flac).
+CREATE TABLE IF NOT EXISTS opus_clips (
+  id TEXT NOT NULL,
+  clip TEXT NOT NULL,
+  PRIMARY KEY (id, clip)
+);
+
 -- "Tell me about paid recording tasks": who ticked it, and the languages
 -- of their own recordings (a task could be offered in those).
 CREATE TABLE IF NOT EXISTS tasks (
@@ -101,4 +110,33 @@ CREATE TABLE IF NOT EXISTS kv_ops (
   kind TEXT NOT NULL,
   n INTEGER NOT NULL,
   PRIMARY KEY (day, kind)
+);
+
+-- "Share my typos": a slip as typed, the word meant, the words around it (dictionary words
+-- only; never a sentence), what decided it (the word judge, a fix kept, a fix undone, a fix
+-- known but not made), the language and keyboard layout. One row per pair and day.
+CREATE TABLE IF NOT EXISTS typos (
+  id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  typed TEXT NOT NULL,
+  meant TEXT NOT NULL,
+  kind TEXT NOT NULL,      -- swap, missing, extra, wrong, space, case, umlaut, several, same
+  source TEXT NOT NULL,    -- judge, fixed, undone, missed
+  lang TEXT NOT NULL,
+  layout TEXT NOT NULL,    -- qwertz, qwerty, … ("" unknown)
+  before TEXT NOT NULL,    -- "" when not a plain dictionary word
+  after TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  received INTEGER NOT NULL,
+  PRIMARY KEY (id, day, typed, meant, source, before, after)
+);
+
+-- "Feedback" in the app: a problem or wish with the lines the person saw and
+-- left in (JSON, see the app's feedback.rs). Under a fresh random id each
+-- time, so nothing links it to an install. Deleted after 90 days.
+CREATE TABLE IF NOT EXISTS feedback (
+  ref TEXT PRIMARY KEY,    -- "F-7K2QX", shown to the person
+  kind TEXT NOT NULL,      -- bug, wish
+  report TEXT NOT NULL,
+  received INTEGER NOT NULL
 );

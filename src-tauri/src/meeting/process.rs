@@ -26,12 +26,25 @@ use crate::settings::MeetingSettings;
 /// One meeting processes at a time; others wait their turn.
 static PROCESSING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The turn of meeting processing and summaries; other model work that
+/// shouldn't compete with them (a summary following a rename) waits for it.
+pub fn processing_turn() -> std::sync::MutexGuard<'static, ()> {
+    PROCESSING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A meeting (or a summary) is being processed right now.
 pub fn busy() -> bool {
     matches!(
         PROCESSING.try_lock(),
         Err(std::sync::TryLockError::WouldBlock)
     )
+}
+
+/// Waits for any meeting (or summary) being processed, then holds the turn
+/// until the guard drops: for background work that comes after them (the
+/// coach).
+pub fn take_turn() -> std::sync::MutexGuard<'static, ()> {
+    PROCESSING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Starts processing on a background thread. `live`: what was transcribed
@@ -51,6 +64,11 @@ pub fn spawn(app: AppHandle, id: String, live: Option<super::live::Live>) {
                 process(&app, &store, &id, live)
             }));
             super::memguard::set_current(None);
+            super::early::clear(&id);
+            // A model loaded during the meeting that no summary took.
+            if sokki_engine::llm::drop_preloaded() {
+                log::info!("Meeting {id}: stopped the summary model loaded during the meeting");
+            }
             let error = match result {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some((format!("{e:#}"), failure_message(&e))),
@@ -120,11 +138,14 @@ fn clear_menu_bar_status(app: &AppHandle) {
 pub fn engine_settings(all: &crate::settings::AppSettings) -> sokki_engine::Settings {
     let m = &all.meetings;
     let mut glossary = m.glossary.clone();
-    for w in &all.custom_words {
+    for w in all.custom_words.iter().chain(&all.vocabulary_learned) {
         if !glossary.contains(w) {
             glossary.push(w.clone());
         }
     }
+    // Learned confusions go to the model as hints only (watch list): every
+    // change in a meeting then shows under its summary, to take back.
+    let name_watch = super::name_check::watch_pairs(&all.vocabulary_heard_as);
     sokki_engine::Settings {
         user_name: m.user_name.clone(),
         summary: m.summary_enabled,
@@ -134,6 +155,11 @@ pub fn engine_settings(all: &crate::settings::AppSettings) -> sokki_engine::Sett
         notes_dir: m.notes_dir_path(),
         llm: llm_settings(m, &all.post_process_api_keys),
         language: None,
+        summary_prompt: m.summary_prompt.clone(),
+        name_check: m.name_check,
+        name_watch,
+        heard_as: Vec::new(),
+        name_people: Vec::new(),
     }
 }
 
@@ -148,6 +174,9 @@ pub fn llm_settings(
         base_url: m.llm_base_url.clone(),
         model: m.llm_model.clone(),
         keys: keys.clone(),
+        cli_model: m.cli_model.clone(),
+        cli_path: m.cli_path.clone(),
+        claude_config_dirs: m.cli_claude_config_dirs.clone(),
     }
 }
 
@@ -160,7 +189,19 @@ fn process(
     let record = store.get(id).context("meeting record missing")?;
     let all_settings = crate::settings::get_settings(app);
     let settings = all_settings.meetings.clone();
-    let engine = engine_settings(&all_settings);
+    #[allow(unused_mut)]
+    let mut engine = engine_settings(&all_settings);
+    // The names check never searches the calendar event's attendees.
+    #[cfg(meetings)]
+    if let Some(e) = super::voices::calendar_event(store, &record) {
+        engine.name_people = e
+            .organizer
+            .iter()
+            .chain(e.attendees.iter())
+            .filter_map(|a| a.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+    }
     let dir = store.audio_dir(id);
 
     // Decode the tracks to 16 kHz mono ("mic.flac" / "system.flac" from a
@@ -177,8 +218,13 @@ fn process(
                 continue;
             };
             let path = dir.join(file);
-            let samples =
+            let mut samples =
                 decode_audio_file(&path).with_context(|| format!("decoding {}", path.display()))?;
+            // The sample meeting's microphone is a silent stand-in: its faint
+            // noise made up words (see `live::tee`).
+            if record.sample && kind == TrackKind::Mic {
+                samples.fill(0.0);
+            }
             tracks.push(Track { kind, samples });
         }
         Ok(tracks)
@@ -214,9 +260,44 @@ fn process(
             }
         };
     let profiles = voice_profiles(app);
-    let namer = |_track: TrackKind, _cluster: &str, embedding: Option<&[f32]>| -> Option<String> {
+    // A known voice of someone the calendar didn't invite needs a closer
+    // match (`voices::NOT_INVITED`).
+    #[cfg(meetings)]
+    let guests = (!record.sample)
+        .then(|| super::voices::guest_list(app, store, &record))
+        .flatten();
+    // Who was in the call, when Sokki knows everyone (the Meet API): a
+    // known voice of someone not on that list names nobody.
+    #[cfg(meetings)]
+    let roster = (!record.sample)
+        .then(|| super::call_roster::complete_roster(app, store, &record))
+        .flatten();
+    let namer = |track: TrackKind, _cluster: &str, embedding: Option<&[f32]>| -> Option<String> {
         let e = embedding?;
-        profiles.as_ref()?.identify(e).map(|(name, _)| name)
+        let profiles = profiles.as_ref()?;
+        #[cfg(meetings)]
+        return super::voices::name_by_voice(
+            profiles,
+            e,
+            guests.as_ref(),
+            // People in the room speak on the microphone; the call's list
+            // only knows who joined the call.
+            super::voices::roster_for(
+                roster.as_ref(),
+                Some(if matches!(track, TrackKind::Mic) {
+                    "mic"
+                } else {
+                    "system"
+                }),
+            ),
+            id,
+            &format!("a {} speaker", track_label(track)),
+        );
+        #[cfg(not(meetings))]
+        {
+            let _ = track;
+            profiles.identify(e).map(|(name, _)| name)
+        }
     };
     let progress = |stage: Stage, progress: Option<f32>| {
         set_stage(app, store, id, stage.as_str(), progress);
@@ -230,6 +311,32 @@ fn process(
         }
         hold
     };
+    // The page shows the transcript while the summary is written, and the
+    // notes typed meanwhile still go into the summary (Robin, 2026-12-15).
+    let transcript_ready = |t: &meeting_core::Transcript| {
+        super::early::set_final(id, t);
+        emit_changed(app, id);
+    };
+    // The engine asks twice (before the summary, before writing the note);
+    // the test pause is for the first only.
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let own_notes_now = || {
+        if !asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::test_mic::pause_before_summary();
+        }
+        super::own_notes::for_processing(store, id)
+    };
+    // The names check never replaces a word of the person's languages.
+    let languages = all_settings.spoken_languages.clone();
+    // Where the spell checker can't tell (no dictionary for a language,
+    // other systems), Sokki's own word lists decide.
+    #[cfg(meetings)]
+    let is_word = move |w: &str| super::fix_word::is_word(w, &languages);
+    #[cfg(not(meetings))]
+    let is_word = {
+        drop(languages);
+        |_: &str| true
+    };
     let out = match sokki_engine::run(
         sokki_engine::Input {
             tracks,
@@ -239,6 +346,9 @@ fn process(
             previous_note: record.note_path.as_deref().map(PathBuf::from),
             warnings,
             live,
+            id: Some(id.to_string()),
+            meeting_dir: Some(store.audio_dir(id)),
+            own_notes: super::own_notes::for_processing(store, &record.id),
         },
         sokki_engine::Deps {
             transcriber: &*transcriber,
@@ -247,6 +357,9 @@ fn process(
             namer: Some(&namer),
             progress: &progress,
             hold_summary: Some(&hold_summary),
+            transcript_ready: Some(&transcript_ready),
+            own_notes_now: Some(&own_notes_now),
+            is_word: Some(&is_word),
         },
         &engine,
     ) {
@@ -275,38 +388,112 @@ fn process(
             .collect();
         crate::voice_data::add_meeting(app, &mic.samples, &own);
     }
+    // "30 Tage": older meeting clips go.
+    crate::voice_data::apply_meeting_clips(app);
 
     // Audio retention.
-    let delete_audio = settings.keep_audio_days == 0;
+    // Read now, not at the start: the switch can flip while it processes.
+    let keep = store.get(id).is_some_and(|r| r.keep_audio);
+    let delete_audio = settings.keep_audio_days == 0 && !keep;
+    // A few seconds of each speaker stay for a while, so the user can still
+    // hear who speaks while naming them (Robin, 10 Dec 2026: 48 hours).
+    let samples_until = (delete_audio && settings.speaker_sample_hours > 0)
+        .then(|| keep_speaker_samples(&dir, &out))
+        .filter(|&n| n > 0)
+        .map(|_| {
+            (chrono::Local::now() + chrono::Duration::hours(settings.speaker_sample_hours as i64))
+                .to_rfc3339()
+        });
     if delete_audio {
         for f in [MIC_FILE, SYSTEM_FILE] {
             let _ = std::fs::remove_file(dir.join(f));
         }
     }
+    crate::video::apply_retention(app);
+    // Names the summary's model corrected: kept for the line under the
+    // summary, and learned for later meetings and dictation.
+    // Not from the sample meeting: its line is hidden, so nothing learned
+    // there could be taken back.
+    #[cfg(meetings)]
+    let (name_fixes, undo_again) = if record.sample {
+        (Vec::new(), Vec::new())
+    } else {
+        super::name_check::learn(app, &out.title, &out.name_fixes, &record.name_fixes)
+    };
+    #[cfg(not(meetings))]
+    let (name_fixes, undo_again): (Vec<super::name_check::NameFixRecord>, Vec<u32>) =
+        (Vec::new(), Vec::new());
 
     store
         .update(id, |r| {
             r.status = MeetingStatus::Done;
             super::title::set_processed(r, &out.title, out.summary_missing.is_some());
             r.note_path = Some(out.note_path.to_string_lossy().into_owned());
+            // A new note: nothing left of a rewrite to take back.
+            r.summary_redo = None;
             r.speakers = out.speakers.clone();
             r.warnings = out.warnings.clone();
             r.summary_missing = out.summary_missing.map(Into::into);
+            r.summary_model = out.summary_model.clone();
+            r.name_fixes = name_fixes.clone();
             r.duration_s = out.duration_s;
             r.online = Some(out.online);
             if delete_audio {
                 r.audio_deleted = true;
+                r.samples_until = samples_until.clone();
             }
         })
         .inspect(super::title::write_typed_into_note)?;
+    // The video of a meeting with screen loses its sound with the meeting's.
+    #[cfg(meetings)]
+    if delete_audio {
+        crate::video::mute_for_meeting(app, id);
+    }
+    #[cfg(meetings)]
+    if let Some(r) = store.get(id) {
+        super::present::write_into_note(store, &r);
+    }
+    // Fixes the person had taken back stay taken back after reprocessing.
+    #[cfg(meetings)]
+    for i in undo_again {
+        if let Err(e) = super::name_check::set_undone(app, id, Some(i), true) {
+            log::warn!("names check: taking fix {i} back again failed: {e}");
+        }
+    }
+    #[cfg(not(meetings))]
+    let _ = undo_again;
+    if out.summary_missing.is_none() {
+        if let Ok(md) = std::fs::read_to_string(&out.note_path) {
+            sokki_engine::speakers::mark_summary(&dir, &md);
+        }
+    }
     if !record.sample {
         crate::milestones::add_meeting(app, id, out.duration_s);
         usage_done(app, id, &settings, out.summary_missing.is_none());
     }
+    // Names from the guest list before the note goes out by mail.
+    #[cfg(meetings)]
+    if !record.sample {
+        let recognised: Vec<String> = out
+            .speaker_info
+            .iter()
+            .filter(|s| s.named_by_hook)
+            .map(|s| s.name.clone())
+            .collect();
+        super::voices::after_processing(app, id, &recognised);
+    }
+    // In the index before anything announces the note, so a hook that
+    // searches finds it.
+    crate::local_index::sync_meeting(app, id);
     emit_changed(app, id);
-    notify_done(app, &out.note_path);
-    #[cfg(target_os = "macos")]
+    #[cfg(meetings)]
     super::mail::after_note(app, id);
+    super::slack::note_ready(app, id);
+    #[cfg(meetings)]
+    crate::hooks::note_ready(app, id);
+    if !record.sample {
+        crate::coach::after_note(app, id);
+    }
     Ok(())
 }
 
@@ -318,7 +505,11 @@ pub const NO_SPEECH_EVENT: &str = "meeting-no-speech";
 /// to existence"): no note, the audio goes to the Trash and the meeting
 /// leaves the list. A meeting that had a note already (reprocessed) keeps
 /// it, and a screen video stays where it is.
-fn no_speech(app: &AppHandle, store: &MeetingStore, record: &MeetingRecord) -> Result<()> {
+pub(super) fn no_speech(
+    app: &AppHandle,
+    store: &MeetingStore,
+    record: &MeetingRecord,
+) -> Result<()> {
     let id = &record.id;
     if record.note_path.is_some() {
         log::info!("Meeting {id}: no speech on reprocessing; the earlier note stays");
@@ -343,7 +534,12 @@ fn no_speech(app: &AppHandle, store: &MeetingStore, record: &MeetingRecord) -> R
         record.source_app.as_deref().unwrap_or("no app")
     );
     let _ = tauri::Emitter::emit(app, NO_SPEECH_EVENT, id);
+    super::indicator::flash_no_speech(app);
     emit_changed(app, id);
+    // An earlier note of this meeting leaves the index.
+    crate::local_index::refresh(app);
+    #[cfg(meetings)]
+    crate::hooks::meeting_event_for(sokki_engine::hooks::event::MEETING_DELETED, record);
     Ok(())
 }
 
@@ -374,9 +570,9 @@ fn usage_done(app: &AppHandle, id: &str, settings: &MeetingSettings, summarized:
     }
 }
 
-fn count_summary(app: &AppHandle, settings: &MeetingSettings, ok: bool) {
+pub(super) fn count_summary(app: &AppHandle, settings: &MeetingSettings, ok: bool) {
     use crate::usage::Count;
-    let cloud = CLOUD_PROVIDERS.contains(&settings.llm_provider.as_str());
+    let cloud = sokki_engine::llm::leaves_device(&settings.llm_provider);
     crate::usage::count(
         app,
         match (ok, cloud) {
@@ -394,13 +590,20 @@ fn count_summary(app: &AppHandle, settings: &MeetingSettings, ok: bool) {
 /// "Try again", so Ollama is started if it isn't running; the background
 /// retry only comes when the model is ready already.
 pub fn spawn_summarize(app: AppHandle, id: String, by_hand: bool) {
+    spawn_summarize_with(app, id, by_hand, None);
+}
+
+/// [`spawn_summarize`] with another language model for this one summary
+/// (`provider`, e.g. "claude_cli"), the settings left as they are: the
+/// meeting card's "Write with Claude Code" while the model on this Mac waits.
+pub fn spawn_summarize_with(app: AppHandle, id: String, by_hand: bool, provider: Option<String>) {
     std::thread::Builder::new()
         .name(format!("summary-{id}"))
         .spawn(move || {
             super::priority::follow_recording();
             let _turn = PROCESSING.lock().unwrap_or_else(|e| e.into_inner());
             let store = app.state::<Arc<MeetingStore>>().inner().clone();
-            summarize_safely(&app, &store, &id, by_hand);
+            summarize_safely(&app, &store, &id, by_hand, provider.as_deref());
         })
         .expect("spawn summary thread");
 }
@@ -408,9 +611,15 @@ pub fn spawn_summarize(app: AppHandle, id: String, by_hand: bool) {
 /// [`summarize`], and whatever happens in it (a panic included), the
 /// meeting ends up done: with its summary, or with the summary missing.
 /// Never left "processing", since the note is complete either way.
-fn summarize_safely(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
+fn summarize_safely(
+    app: &AppHandle,
+    store: &MeetingStore,
+    id: &str,
+    by_hand: bool,
+    provider: Option<&str>,
+) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        summarize(app, store, id, by_hand)
+        summarize(app, store, id, by_hand, provider)
     }));
     if let Err(p) = result {
         log::error!(
@@ -436,7 +645,13 @@ fn end_summary_attempt(r: &mut super::store::MeetingRecord) {
     }
 }
 
-fn summarize(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
+fn summarize(
+    app: &AppHandle,
+    store: &MeetingStore,
+    id: &str,
+    by_hand: bool,
+    provider: Option<&str>,
+) {
     let Some(record) = store.get(id) else { return };
     let Some(note_path) = record.note_path.clone().map(PathBuf::from) else {
         return;
@@ -445,7 +660,11 @@ fn summarize(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
         return;
     }
     let all_settings = crate::settings::get_settings(app);
-    let engine = engine_settings(&all_settings);
+    let mut engine = engine_settings(&all_settings);
+    if let Some(p) = provider {
+        engine.llm.provider = p.to_string();
+        engine.llm.cli_model = String::new();
+    }
     if by_hand {
         let _ = sokki_engine::llm::prepare(&engine.llm, &engine.user_name).join();
     }
@@ -454,9 +673,19 @@ fn summarize(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
         let _ = store.update(id, |r| set_summary_missing(r, SummaryMissing::Waiting));
         return;
     }
-    set_stage(app, store, id, "summarizing", None);
-    let result = sokki_engine::summarize_note(&note_path, &engine);
-    count_summary(app, &all_settings.meetings, result.is_ok());
+    // A background try of a summary that failed before stays out of sight:
+    // shown as "summarizing", the finished meeting flipped between done and
+    // processing every 10 s (second review, 16.12.2026).
+    let again = !by_hand && record.summary_missing == Some(SummaryMissing::Failed);
+    if !again {
+        set_stage(app, store, id, "summarizing", None);
+    }
+    let own = super::own_notes::for_processing(store, id);
+    let result = sokki_engine::summarize_note(&note_path, &engine, own.as_ref());
+    // One failure per meeting in the usage count, not one per background try.
+    if !(again && result.is_err()) {
+        count_summary(app, &all_settings.meetings, result.is_ok());
+    }
     clear_menu_bar_status(app);
     let updated = store.update(id, |r| {
         r.status = MeetingStatus::Done;
@@ -465,6 +694,7 @@ fn summarize(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
                 r.note_path = Some(done.note_path.to_string_lossy().into_owned());
                 super::title::set_summarized(r, done.title.as_deref());
                 r.summary_missing = None;
+                r.summary_model = Some(done.summary_model.clone());
                 r.warnings.retain(|w| {
                     w != sokki_engine::SUMMARY_WAITING && w != sokki_engine::SUMMARY_FAILED
                 });
@@ -474,17 +704,36 @@ fn summarize(app: &AppHandle, store: &MeetingStore, id: &str, by_hand: bool) {
     });
     if let Ok(r) = updated {
         super::title::write_typed_into_note(&r);
+        if result.is_ok() {
+            if let Some(md) = r.note_path.and_then(|p| std::fs::read_to_string(p).ok()) {
+                sokki_engine::speakers::mark_summary(&store.audio_dir(id), &md);
+            }
+        }
     }
+    crate::local_index::sync_meeting(app, id);
     match result {
         Ok(done) => {
             log::info!(
                 "Meeting {id}: summary added to {}",
                 done.note_path.display()
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(meetings)]
             super::mail::after_note(app, id);
+            super::slack::note_ready(app, id);
+            #[cfg(meetings)]
+            crate::hooks::note_ready(app, id);
+            // The coach may have waited for the language model too.
+            crate::coach::after_note(app, id);
         }
-        Err(e) => log::warn!("Meeting {id}: adding the summary failed: {e:#}"),
+        Err(e) => {
+            log::warn!("Meeting {id}: adding the summary failed: {e:#}");
+            // The note waited for the summary; it is as complete as it
+            // gets for now. (Later retries of a failed one fire nothing.)
+            #[cfg(meetings)]
+            if record.summary_missing == Some(SummaryMissing::Waiting) {
+                crate::hooks::note_ready(app, id);
+            }
+        }
     }
 }
 
@@ -503,15 +752,30 @@ fn set_summary_missing(r: &mut super::store::MeetingRecord, m: SummaryMissing) {
 }
 
 /// How often the background retry looks for summaries to add.
-const SUMMARY_RETRY_EVERY: Duration = Duration::from_secs(60);
+const SUMMARY_RETRY_EVERY: Duration = Duration::from_secs(10);
 
-/// When a failed summary is tried again by itself, counted from when it
-/// failed (or from the app's start): three tries, then only by hand.
-const FAILED_RETRY_AFTER: [Duration; 3] = [
-    Duration::from_secs(10 * 60),
-    Duration::from_secs(30 * 60),
-    Duration::from_secs(2 * 3600),
-];
+/// A failed summary is tried again by itself this long after its last try
+/// ended (or after the app's start), until it is written (Robin,
+/// 2026-12-16: "Wenn was beim Zusammenfassen schief ging; Gerne automatisch
+/// immer wieder probieren alle 10s").
+const FAILED_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// After this many tries a summary that keeps failing is tried only every
+/// [`FAILED_RETRY_SLOW`]: one that can never work (a note too long for the
+/// model, a rejected key) must not keep the model on this Mac (~6 GB) or a
+/// subscription busy every 10 s (second review, 16.12.2026).
+const FAILED_FAST_TRIES: usize = 30;
+const FAILED_RETRY_SLOW: Duration = Duration::from_secs(10 * 60);
+/// Only meetings that ended within this are tried again by themselves;
+/// older ones by hand ("Erneut versuchen").
+const FAILED_RETRY_WITHIN: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether meeting `r` ended within [`FAILED_RETRY_WITHIN`].
+fn ended_lately(r: &super::store::MeetingRecord) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&r.started_at).is_ok_and(|start| {
+        let end = start.timestamp() as f64 + r.duration_s.max(0.0);
+        (chrono::Utc::now().timestamp() as f64 - end) < FAILED_RETRY_WITHIN.as_secs_f64()
+    })
+}
 
 /// Automatic tries of failed summaries: per meeting, how many so far and
 /// since when it waits for the next.
@@ -525,9 +789,12 @@ impl FailedTries {
             SummaryMissing::Waiting => true,
             SummaryMissing::Failed => {
                 let (tries, since) = *self.0.entry(id.to_string()).or_insert((0, now));
-                FAILED_RETRY_AFTER
-                    .get(tries)
-                    .is_some_and(|wait| now.duration_since(since) >= *wait)
+                let wait = if tries < FAILED_FAST_TRIES {
+                    FAILED_RETRY_AFTER
+                } else {
+                    FAILED_RETRY_SLOW
+                };
+                now.duration_since(since) >= wait
             }
         }
     }
@@ -544,12 +811,13 @@ impl FailedTries {
     }
 }
 
-/// Background retry: once a minute, adds summaries that wait for the
-/// language model (as soon as it is ready) or that failed (after
-/// [`FAILED_RETRY_AFTER`]). Only while the Mac has memory to spare, nothing
-/// is recorded and no meeting is processed, so a summary never competes
-/// with a meeting. It never starts Ollama itself (that happens when a
-/// meeting needs it, or by hand).
+/// Background retry: every [`SUMMARY_RETRY_EVERY`], adds summaries that
+/// wait for the language model (as soon as it is ready) or that failed in
+/// a meeting of the last day ([`FAILED_RETRY_AFTER`] after the last try,
+/// [`FAILED_RETRY_SLOW`] after [`FAILED_FAST_TRIES`]). Only while the Mac
+/// has memory to spare, nothing is recorded and no meeting is processed,
+/// so a summary never competes with a meeting. It never starts Ollama
+/// itself (that happens when a meeting needs it, or by hand).
 pub fn retry_summaries(app: &AppHandle) {
     let app = app.clone();
     let _ = std::thread::Builder::new()
@@ -570,11 +838,23 @@ fn retry_summaries_once(app: &AppHandle, tries: &mut FailedTries) {
         return;
     }
     let now = std::time::Instant::now();
+    // Meetings that got their summary, were deleted or aged out leave the
+    // count; one waiting for the model keeps it.
+    tries.0.retain(|id, _| {
+        records
+            .iter()
+            .any(|r| &r.id == id && r.summary_missing.is_some() && ended_lately(r))
+    });
+    let mut waiting = Vec::new();
     let due: Vec<String> = records
         .into_iter()
         .filter(|r| r.status == MeetingStatus::Done && r.note_path.is_some())
+        .filter(|r| r.summary_missing != Some(SummaryMissing::Failed) || ended_lately(r))
         .filter_map(|r| {
             let missing = r.summary_missing?;
+            if missing == SummaryMissing::Waiting {
+                waiting.push(r.id.clone());
+            }
             tries.due(&r.id, missing, now).then_some(r.id)
         })
         .collect();
@@ -582,12 +862,37 @@ fn retry_summaries_once(app: &AppHandle, tries: &mut FailedTries) {
         return;
     }
     let engine = engine_settings(&crate::settings::get_settings(app));
-    if !engine.summary || !super::memguard::memory_to_spare() {
+    if !engine.summary {
         return;
     }
-    if sokki_engine::llm::check(&engine.llm, &engine.user_name, false).state != "ready" {
+    // Only a model on this Mac needs its memory: a CLI or a cloud model
+    // never waits for it.
+    // The model first: a model still missing is the reason, whatever the
+    // memory (the card said "free memory" while the model's download had
+    // stopped, 3.12.2026).
+    let local = runs_on_this_mac(&engine.llm.provider);
+    let state = sokki_engine::llm::check(&engine.llm, &engine.user_name, false).state;
+    // Only summaries that wait are said to wait (card, notice); a failed one
+    // keeps saying it failed.
+    if state != "ready" {
+        if !waiting.is_empty() {
+            note_wait(app, &waiting, "model", &state, 0);
+        }
         return;
     }
+    if local && !super::memguard::memory_to_spare() {
+        if !waiting.is_empty() {
+            note_wait(
+                app,
+                &waiting,
+                "memory",
+                "",
+                needed_bytes(&engine.llm.provider),
+            );
+        }
+        return;
+    }
+    clear_wait(app);
     for id in due {
         // A meeting being processed (or a summary by hand) goes first.
         let _turn = match PROCESSING.try_lock() {
@@ -595,49 +900,273 @@ fn retry_summaries_once(app: &AppHandle, tries: &mut FailedTries) {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
-        if !super::memguard::memory_to_spare() {
+        if local && !super::memguard::memory_to_spare() {
             return;
         }
-        log::info!("Meeting {id}: adding the missing summary in the background");
-        summarize_safely(app, &store, &id, false);
-        let failed = store
-            .get(&id)
-            .is_some_and(|r| r.summary_missing == Some(SummaryMissing::Failed));
-        tries.tried(&id, failed, std::time::Instant::now());
+        match tries.0.get(&id) {
+            Some((n, _)) if *n > 0 => log::info!(
+                "Meeting {id}: adding the missing summary in the background (try {})",
+                n + 1
+            ),
+            _ => log::info!("Meeting {id}: adding the missing summary in the background"),
+        }
+        summarize_safely(app, &store, &id, false, None);
+        // A try that found the model not ready (Waiting) keeps the count, so
+        // a flapping model can't restart the fast tries.
+        match store.get(&id).and_then(|r| r.summary_missing) {
+            Some(SummaryMissing::Failed) => tries.tried(&id, true, std::time::Instant::now()),
+            Some(SummaryMissing::Waiting) => {}
+            None => tries.tried(&id, false, std::time::Instant::now()),
+        }
     }
 }
 
-/// Deletes audio older than the retention period (called at startup).
+/// Why the summaries that wait for the language model haven't come yet: the
+/// meeting card says so (`summary_wait`), and after [`WAIT_NOTICE_AFTER`]
+/// a notice does (first-impression, 3.12.2026: a first meeting's summary
+/// waited 30 min for free memory without a word).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, specta::Type)]
+pub struct SummaryWait {
+    /// "" (nothing waits, or a retry is due), "memory" (the Mac has too
+    /// little free memory for the model on it) or "model" (the language
+    /// model isn't ready: see `state`).
+    pub reason: String,
+    /// `sokki_engine::llm::Status::state` when `reason` is "model":
+    /// "model_missing" (still downloading), "logged_out", "limited", …
+    pub state: String,
+    /// What the model on this Mac needs, in bytes; 0 when unknown.
+    pub needed_bytes: u64,
+    /// Free memory now, in bytes; 0 when unknown.
+    pub free_bytes: u64,
+    /// How long this reason has held, in seconds.
+    pub for_s: u64,
+}
+
+/// A waiting summary raises a notice after this long.
+const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+struct Wait {
+    reason: &'static str,
+    state: String,
+    needed: u64,
+    since: std::time::Instant,
+    noticed: bool,
+}
+
+static WAIT: std::sync::Mutex<Option<Wait>> = std::sync::Mutex::new(None);
+
+/// The built-in model's peak memory while it summarizes (Gemma 4 E4B with
+/// its draft model; `SUMMARY_NEEDS_BYTES` in src/hooks/useSummaryModel.ts).
+const BUILTIN_NEEDS_BYTES: u64 = 5_600_000_000;
+
+fn runs_on_this_mac(provider: &str) -> bool {
+    matches!(provider.trim(), sokki_engine::llm::BUILTIN | "ollama")
+}
+
+fn needed_bytes(provider: &str) -> u64 {
+    if provider.trim() == sokki_engine::llm::BUILTIN {
+        BUILTIN_NEEDS_BYTES
+    } else {
+        0
+    }
+}
+
+fn free_bytes() -> u64 {
+    match (
+        super::memguard::pressure_and_free_percent(),
+        super::memguard::total_bytes(),
+    ) {
+        (Some((_, free)), Some(total)) => total / 100 * free.clamp(0, 100) as u64,
+        _ => 0,
+    }
+}
+
+/// Why the waiting summaries wait, for the meeting card.
+pub fn summary_wait() -> SummaryWait {
+    let Ok(wait) = WAIT.lock() else {
+        return SummaryWait::default();
+    };
+    match wait.as_ref() {
+        None => SummaryWait::default(),
+        Some(w) => SummaryWait {
+            reason: w.reason.into(),
+            state: w.state.clone(),
+            needed_bytes: w.needed,
+            free_bytes: free_bytes(),
+            for_s: w.since.elapsed().as_secs(),
+        },
+    }
+}
+
+fn note_wait(app: &AppHandle, due: &[String], reason: &'static str, state: &str, needed: u64) {
+    let raise = {
+        let Ok(mut wait) = WAIT.lock() else { return };
+        let same = wait
+            .as_ref()
+            .is_some_and(|w| w.reason == reason && w.state == state);
+        if !same {
+            log::info!(
+                "{} summary(s) wait: {}",
+                due.len(),
+                if reason == "memory" {
+                    "the Mac has too little memory to spare".to_string()
+                } else {
+                    format!("the language model isn't ready ({state})")
+                }
+            );
+            *wait = Some(Wait {
+                reason,
+                state: state.to_string(),
+                needed,
+                since: std::time::Instant::now(),
+                noticed: false,
+            });
+        }
+        let w = wait.as_mut().expect("set above");
+        let due_now = !w.noticed && w.since.elapsed() >= WAIT_NOTICE_AFTER;
+        if due_now {
+            w.noticed = true;
+        }
+        due_now
+    };
+    // Each meeting card already says why; the notice is for someone who
+    // isn't looking at it.
+    if raise {
+        crate::notices::raise(
+            app,
+            crate::notices::Notice::new(
+                crate::notices::NoticeCode::SummaryWaiting,
+                crate::notices::NoticeSource::Meeting,
+            )
+            .with_detail(Some(reason.to_string())),
+        );
+    }
+    for id in due {
+        emit_changed(app, id);
+    }
+}
+
+fn clear_wait(app: &AppHandle) {
+    let was = WAIT.lock().ok().and_then(|mut w| w.take());
+    if was.is_some_and(|w| w.noticed) {
+        crate::notices::clear_matching(
+            app,
+            crate::notices::NoticeSource::Meeting,
+            Some(crate::notices::NoticeCode::SummaryWaiting),
+        );
+    }
+}
+
+/// Folder in a meeting's audio folder that holds the speakers' samples.
+pub const SAMPLES_DIR: &str = "samples";
+/// A speaker's sample is at most this long, seconds (the length of a clip).
+const SAMPLE_MAX_S: f64 = 8.0;
+
+/// Cuts each speaker's longest line (at most [`SAMPLE_MAX_S`]) from its
+/// track into `samples/<n>.wav` and notes the file in `speakers.json`.
+/// Returns how many were kept.
+fn keep_speaker_samples(dir: &std::path::Path, out: &sokki_engine::process::Output) -> usize {
+    const RATE: f64 = 16_000.0;
+    let mut speakers = load_speakers(dir);
+    let mut kept = 0;
+    for (n, saved) in speakers.iter_mut().enumerate() {
+        let Some(info) = out.speaker_info.iter().find(|i| i.name == saved.name) else {
+            continue;
+        };
+        let Some(seg) = out
+            .transcript
+            .segments
+            .iter()
+            .filter(|s| s.speaker == saved.name && s.track == info.track)
+            .max_by(|a, b| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)))
+        else {
+            continue;
+        };
+        let Some(track) = out
+            .tracks
+            .get(info.track_index)
+            .filter(|t| t.kind == info.track)
+            .or_else(|| out.tracks.iter().find(|t| t.kind == info.track))
+        else {
+            continue;
+        };
+        let end = seg.end_s.min(seg.start_s + SAMPLE_MAX_S);
+        let a = ((seg.start_s * RATE) as usize).min(track.samples.len());
+        let b = ((end * RATE) as usize).min(track.samples.len());
+        if b <= a {
+            continue;
+        }
+        let name = format!("{n}.wav");
+        let folder = dir.join(SAMPLES_DIR);
+        if std::fs::create_dir_all(&folder).is_err()
+            || crate::audio_toolkit::save_wav_file(folder.join(&name), &track.samples[a..b])
+                .is_err()
+        {
+            continue;
+        }
+        saved.sample = Some(name);
+        kept += 1;
+    }
+    if kept > 0 {
+        if let Ok(text) = serde_json::to_string(&speakers) {
+            let _ = std::fs::write(dir.join(SPEAKERS_FILE), text);
+        }
+    }
+    kept
+}
+
+/// Deletes the speakers' samples whose time is up (at launch, every hour).
+pub fn delete_old_samples(app: &AppHandle) {
+    let store = app.state::<Arc<MeetingStore>>();
+    let now = chrono::Local::now();
+    for r in store.list() {
+        let Some(until) = r.samples_until.as_deref() else {
+            continue;
+        };
+        let due = chrono::DateTime::parse_from_rfc3339(until)
+            .map(|t| t <= now)
+            .unwrap_or(true);
+        if !due {
+            continue;
+        }
+        let dir = store.audio_dir(&r.id);
+        let _ = std::fs::remove_dir_all(dir.join(SAMPLES_DIR));
+        let mut speakers = load_speakers(&dir);
+        if speakers.iter().any(|s| s.sample.is_some()) {
+            for s in &mut speakers {
+                s.sample = None;
+            }
+            if let Ok(text) = serde_json::to_string(&speakers) {
+                let _ = std::fs::write(dir.join(SPEAKERS_FILE), text);
+            }
+        }
+        let _ = store.update(&r.id, |r| r.samples_until = None);
+        log::info!("Meeting {}: speaker samples deleted", r.id);
+    }
+}
+
+/// Deletes audio older than the retention period (at startup, and when the
+/// period changes). 0 ("Direkt nach der Notiz") deletes the audio of every
+/// finished meeting; until 10 Dec 2026 it deleted none of the older ones,
+/// so picking it later left them all.
 pub fn apply_retention(app: &AppHandle) {
     let settings = crate::settings::get_settings(app).meetings;
     let store = app.state::<Arc<MeetingStore>>();
-    if settings.keep_audio_days == 0 {
-        return;
-    }
     let cutoff = chrono::Local::now() - chrono::Duration::days(settings.keep_audio_days as i64);
     for r in store.list() {
         let old = chrono::DateTime::parse_from_rfc3339(&r.started_at)
             .map(|t| t < cutoff)
             .unwrap_or(false);
-        if old && !r.audio_deleted && r.status == MeetingStatus::Done {
+        if old && !r.audio_deleted && !r.keep_audio && r.status == MeetingStatus::Done {
             let dir = store.audio_dir(&r.id);
             for f in [MIC_FILE, SYSTEM_FILE] {
                 let _ = std::fs::remove_file(dir.join(f));
             }
             let _ = store.update(&r.id, |r| r.audio_deleted = true);
+            #[cfg(meetings)]
+            crate::video::mute_for_meeting(app, &r.id);
         }
     }
-}
-
-fn notify_done(_app: &AppHandle, note_path: &std::path::Path) {
-    if crate::test_mic::active() {
-        return; // nothing pops up on the developer's screen
-    }
-    let title = note_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    super::detect::notify("Meeting-Notiz fertig", &title);
 }
 
 // ------------------------------------------------------------- transcriber
@@ -724,21 +1253,175 @@ impl Transcriber for EngineTranscriber {
 /// with the app) and its model file (downloaded next to the speaker models)
 /// are.
 pub fn set_builtin_llm_paths(app: &AppHandle) {
-    let server = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|d| d.join("resources").join("llm").join("llama-server"));
+    let server = app.path().resource_dir().ok().map(|d| {
+        d.join("resources").join("llm").join(if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        })
+    });
     // Any summary or title with a local model first frees the cleanup
     // model's memory.
     sokki_engine::llm::set_before_local_job(crate::dictation_cleanup::stop_model);
+    // A failed CLI job (the person's Claude/Codex) raises a notice; the
+    // next one that works clears it.
+    let _ = CLI_APP.set(app.clone());
+    sokki_engine::llm::set_cli_events(sokki_engine::llm::CliEvents {
+        failed: cli_failed,
+        succeeded: cli_succeeded,
+    });
+    sokki_engine::llm::find_clis_in_background();
+    // Claude Code's other logins (a second subscription): known before the
+    // first job, the signed-out ones left out.
+    let llm = engine_settings(&crate::settings::get_settings(app)).llm;
+    std::thread::spawn(move || {
+        for a in sokki_engine::llm::claude_accounts(&llm) {
+            log::info!(
+                "Claude Code login {} ({:?}): {}",
+                a.dir.as_deref().unwrap_or("~/.claude"),
+                a.source,
+                match a.logged_in {
+                    Some(true) => "signed in",
+                    Some(false) => "signed out",
+                    None => "login state unknown",
+                }
+            );
+        }
+    });
     sokki_engine::llm::set_builtin_paths(sokki_engine::llm::BuiltinPaths {
         server,
         models_dir: Some(models_dir(app)),
     });
 }
 
-fn models_dir(app: &AppHandle) -> PathBuf {
+static CLI_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+const CLI_CODES: [crate::notices::NoticeCode; 3] = [
+    crate::notices::NoticeCode::CliSignedOut,
+    crate::notices::NoticeCode::CliLimitReached,
+    crate::notices::NoticeCode::CliFailed,
+];
+
+fn cli_failed(e: &meeting_core::cli_llm::CliError, fell_back: bool) {
+    use crate::notices::{Notice, NoticeCode, NoticeSource};
+    use meeting_core::cli_llm::CliFailure;
+    let Some(app) = CLI_APP.get() else { return };
+    if e.held {
+        // Reported when the limit was hit; not again for every job.
+        return;
+    }
+    let code = match e.failure {
+        CliFailure::LoggedOut => NoticeCode::CliSignedOut,
+        CliFailure::Limit => NoticeCode::CliLimitReached,
+        _ => NoticeCode::CliFailed,
+    };
+    let detail = format!(
+        "{}{}",
+        e,
+        if fell_back {
+            ""
+        } else {
+            " (no on-device model to take over)"
+        }
+    );
+    log::info!("Notice {code:?} raised: {detail}");
+    let resets_at = e.resets_at.filter(|_| code == NoticeCode::CliLimitReached);
+    crate::notices::raise(
+        app,
+        Notice::new(code, NoticeSource::Model)
+            .with_detail(detail)
+            .with_resets_at(resets_at),
+    );
+    // At the reset the notice goes: the next job asks the CLI again, and a
+    // limit that still holds raises it anew.
+    if let Some(until) = resets_at {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let wait = until - chrono::Utc::now().timestamp();
+            std::thread::sleep(std::time::Duration::from_secs(wait.max(0) as u64 + 1));
+            let s = crate::settings::get_settings(&app);
+            let llm = engine_settings(&s).llm;
+            if sokki_engine::llm::cli_limited_until(&llm).is_none() {
+                log::info!("Language model: the CLI's usage limit has reset");
+                crate::notices::clear_matching(
+                    &app,
+                    NoticeSource::Model,
+                    Some(NoticeCode::CliLimitReached),
+                );
+            }
+        });
+    }
+}
+
+fn cli_succeeded(_kind: meeting_core::cli_llm::CliKind) {
+    let Some(app) = CLI_APP.get() else { return };
+    for code in CLI_CODES {
+        crate::notices::clear_matching(app, crate::notices::NoticeSource::Model, Some(code));
+    }
+}
+
+/// Downloads the built-in model (Gemma 4 E4B: summaries and dictation
+/// cleanup use the same files), one download at a time (`pull::LLM`).
+/// Progress goes to both screens that offer it ("meeting-llm-pull" and
+/// "dictation-cleanup-pull"). Afterwards the model it replaced is deleted.
+pub fn download_builtin(app: &AppHandle) -> std::result::Result<(), String> {
+    use tauri::Emitter;
+    // A dropped connection used to end the download for good, silently: a
+    // fresh install's first summary never came (the draft model stopped at
+    // 68 of 98 MB, 3.12.2026). Each try resumes where the last one stopped.
+    const WAITS_S: [u64; 5] = [5, 15, 30, 60, 120];
+    let mut tries = 0;
+    let result = loop {
+        let result = super::pull::LLM.run(|note| {
+            sokki_engine::llm::download_model(&sokki_engine::llm::BUILTIN_MODEL, |p| {
+                note(p.clone());
+                let _ = app.emit("meeting-llm-pull", p.clone());
+                let _ = app.emit("dictation-cleanup-pull", p);
+            })
+            .map_err(|e| format!("{e:#}"))
+        });
+        match result {
+            Err(e) if tries < WAITS_S.len() => {
+                log::warn!(
+                    "Downloading the built-in language model failed ({e}); trying again in {} s",
+                    WAITS_S[tries]
+                );
+                std::thread::sleep(std::time::Duration::from_secs(WAITS_S[tries]));
+                tries += 1;
+            }
+            Err(e) => {
+                log::warn!("Downloading the built-in language model failed for good: {e}");
+                break Err(e);
+            }
+            Ok(()) => break Ok(()),
+        }
+    };
+    sokki_engine::llm::remove_replaced_models();
+    result
+}
+
+/// Gemma 4 E4B replaced Qwen 3.5 9B as the built-in model (25.11.2026).
+/// Whoever had the 9B gets Gemma downloaded in the background, and the 9B's
+/// 5.7 GB are freed once Gemma is complete. Until then a summary waits and
+/// is retried (`retry_summaries`).
+pub fn move_to_gemma(app: &AppHandle) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("move-to-gemma".into())
+        .spawn(move || {
+            if sokki_engine::llm::replaced_model_waiting() {
+                log::info!("The built-in model is now Gemma 4 E4B; downloading it");
+                match download_builtin(&app) {
+                    Ok(()) => log::info!("Gemma 4 E4B downloaded; the 9B is deleted"),
+                    Err(e) => log::warn!("Downloading Gemma 4 E4B failed: {e}"),
+                }
+            } else {
+                sokki_engine::llm::remove_replaced_models();
+            }
+        });
+}
+
+pub(crate) fn models_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -818,7 +1501,7 @@ impl ChildDiarizer {
 const VOICES_NOT_RECOGNISED: &str =
     "Known voices weren't recognized this time, so speakers have generic names.";
 
-fn profiles_path(app: &AppHandle) -> PathBuf {
+pub fn profiles_path(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -838,6 +1521,14 @@ pub fn voice_profiles(app: &AppHandle) -> Option<diarize::VoiceProfiles> {
 
 pub use sokki_engine::llm::{default_cloud_model, PullProgress, CLOUD_PROVIDERS};
 pub use sokki_engine::speakers::{load as load_speakers, SavedSpeaker, SPEAKERS_FILE};
+
+#[cfg(meetings)]
+fn track_label(t: TrackKind) -> &'static str {
+    match t {
+        TrackKind::Mic => "microphone",
+        TrackKind::System => "call",
+    }
+}
 
 fn save_speakers(dir: &std::path::Path, speakers: &[meeting_core::pipeline::SpeakerInfo]) {
     sokki_engine::speakers::save(dir, speakers)
@@ -890,6 +1581,24 @@ pub fn pull_model(settings: &MeetingSettings, progress: impl FnMut(PullProgress)
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_model_on_this_mac_waits_for_memory() {
+        assert!(runs_on_this_mac("builtin"));
+        assert!(runs_on_this_mac("ollama"));
+        for cloud in [
+            "claude_cli",
+            "codex_cli",
+            "copilot_cli",
+            "anthropic",
+            "openai",
+            "openrouter",
+        ] {
+            assert!(!runs_on_this_mac(cloud), "{cloud}");
+        }
+        assert_eq!(needed_bytes("builtin"), BUILTIN_NEEDS_BYTES);
+        assert_eq!(needed_bytes("claude_cli"), 0);
+    }
+
     fn record(status: MeetingStatus) -> super::super::store::MeetingRecord {
         super::super::store::MeetingRecord {
             id: "m".into(),
@@ -902,13 +1611,27 @@ mod tests {
             note_path: Some("/notes/2026-11-20 1420 Meeting.md".into()),
             speakers: Vec::new(),
             warnings: Vec::new(),
+            warning_fixes: Default::default(),
             summary_missing: None,
             audio_deleted: false,
+            samples_until: None,
+            keep_audio: false,
             online: None,
             title_by_hand: false,
             title_provisional: false,
             sample: false,
             mailed: None,
+            note_only: false,
+            summary_model: None,
+            name_fixes: Vec::new(),
+            summary_updating: false,
+            mail_at: None,
+            mail_held: false,
+            mail_wanted: false,
+            post_held: false,
+            present: Vec::new(),
+            mail_confirmed: Vec::new(),
+            summary_redo: None,
         }
     }
 
@@ -941,29 +1664,46 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_summary_is_tried_again_three_times_then_only_by_hand() {
+    fn a_failed_summary_is_tried_every_10_s_then_every_10_min() {
         let mut t = FailedTries::default();
         let t0 = std::time::Instant::now();
-        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        let sec = |s: u64| t0 + Duration::from_secs(s);
         // Waiting for the model: whenever it's ready.
         assert!(t.due("w", SummaryMissing::Waiting, t0));
-        // Failed: after 10 min, then 30 min after that try, then 2 h.
+        // Failed: 10 s after it was seen, then 10 s after each try ...
         assert!(!t.due("f", SummaryMissing::Failed, t0));
-        assert!(!t.due("f", SummaryMissing::Failed, min(9)));
-        assert!(t.due("f", SummaryMissing::Failed, min(10)));
-        t.tried("f", true, min(10));
-        assert!(!t.due("f", SummaryMissing::Failed, min(39)));
-        assert!(t.due("f", SummaryMissing::Failed, min(40)));
-        t.tried("f", true, min(40));
-        assert!(t.due("f", SummaryMissing::Failed, min(160)));
-        t.tried("f", true, min(160));
-        assert!(!t.due("f", SummaryMissing::Failed, min(100_000)));
-        // Model not ready at a try: no try used up, counting starts again.
-        let mut t = FailedTries::default();
-        assert!(!t.due("g", SummaryMissing::Failed, t0));
-        t.tried("g", false, min(10));
-        assert!(!t.due("g", SummaryMissing::Failed, min(15)));
-        assert!(t.due("g", SummaryMissing::Failed, min(25)));
+        assert!(!t.due("f", SummaryMissing::Failed, sec(9)));
+        assert!(t.due("f", SummaryMissing::Failed, sec(10)));
+        let mut at = 10;
+        for _ in 0..FAILED_FAST_TRIES {
+            assert!(t.due("f", SummaryMissing::Failed, sec(at)));
+            at += 60; // a try takes a while
+            t.tried("f", true, sec(at));
+            at += 10;
+        }
+        // ... then every 10 min, without end.
+        let mut since = at - 10;
+        for _ in 0..5 {
+            assert!(!t.due("f", SummaryMissing::Failed, sec(since + 10)));
+            assert!(!t.due("f", SummaryMissing::Failed, sec(since + 599)));
+            assert!(t.due("f", SummaryMissing::Failed, sec(since + 600)));
+            since += 600 + 60;
+            t.tried("f", true, sec(since));
+        }
+        // Written: the count starts again should it ever fail again.
+        t.tried("f", false, sec(since + 70));
+        assert!(!t.0.contains_key("f"));
+    }
+
+    #[test]
+    fn only_failed_summaries_of_the_last_day_are_tried_by_themselves() {
+        let mut r = record(MeetingStatus::Done);
+        let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
+        r.duration_s = 1800.0;
+        r.started_at = ago(2);
+        assert!(ended_lately(&r));
+        r.started_at = ago(25);
+        assert!(!ended_lately(&r));
     }
 
     #[test]
@@ -977,5 +1717,17 @@ mod tests {
         assert_eq!(l.keys.get("anthropic").map(String::as_str), Some("k"));
         let cfg = sokki_engine::llm::config(&l, &s.user_name);
         assert_eq!(cfg.model, "claude-opus-5-5");
+    }
+
+    /// Robin, 2026-12-01: finished meetings must not send macOS Notification
+    /// Center banners (they piled up in the right sidebar).
+    #[test]
+    fn finished_meetings_do_not_send_macos_notifications() {
+        let src = include_str!("process.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code.contains("detect::notify(") && !code.contains("notify_macos::notify("),
+            "process.rs must not push macOS notifications when a meeting finishes"
+        );
     }
 }

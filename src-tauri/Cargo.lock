@@ -1746,6 +1746,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c"
 
 [[package]]
+name = "dictation-core"
+version = "0.1.0"
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4241,6 +4245,8 @@ name = "meeting-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "log",
  "serde",
  "serde_json",
  "sonora",
@@ -4254,6 +4260,7 @@ dependencies = [
  "libc",
  "log",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4261,6 +4268,7 @@ name = "meeting-mail"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "getrandom 0.2.17",
  "log",
  "meeting-core",
@@ -4268,6 +4276,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ureq 3.2.0",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -7378,6 +7387,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sokki-api"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sokki-app"
 version = "0.10.1"
 dependencies = [
@@ -7388,6 +7406,7 @@ dependencies = [
  "chrono",
  "clap",
  "diarize",
+ "dictation-core",
  "earshot",
  "enigo",
  "env_filter",
@@ -7428,11 +7447,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",
+ "sokki-api",
  "sokki-autocorrect",
  "sokki-engine",
+ "sokki-index",
+ "sokki-journal",
  "sokki-keys",
  "sokki-link",
  "sokki-recorder",
+ "sokki-slack",
+ "sokki-typos",
+ "sokki-vault",
  "specta",
  "specta-typescript",
  "strsim",
@@ -7459,6 +7484,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "transcribe-cpp",
+ "uds_windows",
  "ureq 3.2.0",
  "webkit2gtk-sys",
  "webview2-com",
@@ -7472,7 +7498,10 @@ name = "sokki-autocorrect"
 version = "0.1.0"
 dependencies = [
  "log",
+ "sokki-keys",
  "sokki-typos",
+ "unicode-segmentation",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -7512,13 +7541,53 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "ed25519-dalek",
+ "flate2",
+ "libc",
  "log",
  "meeting-core",
+ "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sokki-index",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.23.10+spec-1.0.0",
  "ureq 3.2.0",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "sokki-index"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "log",
+ "meeting-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "specta",
+]
+
+[[package]]
+name = "sokki-journal"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "meeting-chat",
+ "natural",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "strsim",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -7529,6 +7598,7 @@ dependencies = [
  "block2",
  "evdev",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -7569,8 +7639,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sokki-slack"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq 3.2.0",
+]
+
+[[package]]
 name = "sokki-typos"
 version = "0.1.0"
+
+[[package]]
+name = "sokki-vault"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "specta",
+]
 
 [[package]]
 name = "sonora"
@@ -8600,9 +8693,9 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-store"
-version = "2.4.2"
+version = "2.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca1a8ff83c269b115e98726ffc13f9e548a10161544a92ad121d6d0a96e16ea"
+checksum = "f2c7c771d3ce796b48c6e52b2fac38087d479a3c58e0424d3850cc21db6b4a69"
 dependencies = [
  "dunce",
  "serde",
@@ -9106,6 +9199,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime 0.7.5+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 0.7.14",
 ]
 
@@ -9238,24 +9332,34 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp"
-version = "0.4.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf6687b4c73890aea4515632afb1586d48998f22f38e02e3cfbcd7d1543cd4a"
+checksum = "ed958c9cb5e615db6d234747d45c02d20dafd7f61a67a89fde9c4cba4523ebba"
 dependencies = [
  "log",
  "serde",
  "thiserror 2.0.18",
  "transcribe-cpp-sys",
+ "transcribe-cpp-types",
 ]
 
 [[package]]
 name = "transcribe-cpp-sys"
-version = "0.4.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32f94fb1e9a3033101bbd500d02993cfc95e315f24417038fd42f1fd80e1059a"
+checksum = "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e"
 dependencies = [
  "cmake",
  "serde_json",
+]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e7f97482b15eaef61f3233de7ddbf6b0fcef437e87df2f714408c4b79112d91"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

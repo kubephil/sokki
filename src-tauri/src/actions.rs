@@ -16,7 +16,7 @@ use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
 };
 use crate::TranscriptionCoordinator;
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -127,6 +127,47 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// The dictation between its stop and its paste (its recording session), 0
+/// when none. Once a dictation has stopped, its text is never thrown away:
+/// the X skips the processing instead (Robin, 2.12.2026, after the X lost a
+/// two-minute dictation: "If I cancel the processing, I should get the raw
+/// text typed in").
+static FINISHING: AtomicU64 = AtomicU64::new(0);
+/// The finishing dictation whose processing the user skipped.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The X (or the cancel key, tray item, `--cancel`) while a dictation that
+/// stopped is being transcribed or processed: its processing is skipped and
+/// the transcript goes in as it is. `false` when no stopped dictation is the
+/// latest one, so the X cancels as before (a recording still running).
+pub fn skip_processing() -> bool {
+    let finishing = FINISHING.load(Ordering::SeqCst);
+    if finishing == 0 || finishing != RECORDING_SESSION.load(Ordering::SeqCst) {
+        return false;
+    }
+    SKIPPED.store(finishing, Ordering::SeqCst);
+    info!("Dictation: X after the stop; its processing is skipped, the transcript goes in");
+    true
+}
+
+fn skipped(session: u64) -> bool {
+    SKIPPED.load(Ordering::SeqCst) == session
+}
+
+/// Marks a dictation as finishing from its stop until it is dropped.
+struct Finishing(u64);
+impl Finishing {
+    fn new(session: u64) -> Self {
+        FINISHING.store(session, Ordering::SeqCst);
+        Self(session)
+    }
+}
+impl Drop for Finishing {
+    fn drop(&mut self) {
+        let _ = FINISHING.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
 struct FinishGuard(AppHandle, Arc<TranscriptionManager>);
@@ -198,6 +239,28 @@ fn non_blank_post_processed_text(text: String) -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+/// The text to paste and keep for a cleanup's outcome at the stop.
+fn cleanup_output(
+    transcript: &str,
+    outcome: crate::dictation_cleanup::Cleanup,
+) -> ProcessedTranscription {
+    use crate::dictation_cleanup::Cleanup;
+    let (cleaned, failed) = match outcome {
+        Cleanup::Cleaned(t) => (Some(t), false),
+        // Partly cleaned is still what the user set up, as far as it got;
+        // no notice, the wait was the point.
+        Cleanup::Late(t) if t.trim() != transcript.trim() => (Some(t), false),
+        Cleanup::Late(_) | Cleanup::Skipped => (None, false),
+        Cleanup::Failed => (None, true),
+    };
+    ProcessedTranscription {
+        final_text: cleaned.clone().unwrap_or_else(|| transcript.to_string()),
+        post_processed_text: cleaned,
+        post_process_prompt: None,
+        post_process_failed: failed,
     }
 }
 
@@ -484,7 +547,20 @@ pub(crate) async fn process_transcription_output(
     let mut post_process_prompt: Option<String> = None;
     let mut post_process_failed = false;
 
-    if post_process {
+    if post_process && crate::writing::on(&settings) {
+        // Writing mode (beta): the transcript is an instruction; the draft is
+        // pasted, or the transcript when no model answered.
+        match crate::writing::draft(app, &final_text).await {
+            Ok(text) => {
+                post_processed_text = Some(text.clone());
+                final_text = text;
+            }
+            Err(e) => {
+                warn!("Writing mode: no draft ({e:#}); pasting the instruction as transcribed");
+                post_process_failed = true;
+            }
+        }
+    } else if post_process {
         // A reply that's blank once cleaned is no better than none.
         let outcome = match tokio::time::timeout(
             POST_PROCESS_TIMEOUT,
@@ -620,7 +696,7 @@ impl ShortcutAction for TranscribeAction {
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
         match settings.overlay_style {
-            // A model that doesn't stream gets live text too (LiveDecode::Preview).
+            // A model that doesn't stream gets live text too (its chunks are previewed).
             OverlayStyle::Live => utils::show_streaming_overlay(app),
             OverlayStyle::Minimal => show_recording_overlay(app),
             OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
@@ -709,7 +785,11 @@ impl ShortcutAction for TranscribeAction {
             // cleaned up as it is spoken.
             if !self.post_process {
                 crate::dictation_cleanup::begin(app);
+            } else if crate::writing::on(&settings) {
+                // Writing mode (beta): reads the screen and starts the model now.
+                crate::writing::begin(app);
             }
+            crate::hooks::dictation_started();
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
@@ -745,6 +825,8 @@ impl ShortcutAction for TranscribeAction {
         let ah = app.clone();
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+        // No more live previews: the decoder goes straight to the last chunk.
+        tm.stream_router().mark_stopping();
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
         set_tray_state(app, TrayIconState::Transcribing);
@@ -774,9 +856,12 @@ impl ShortcutAction for TranscribeAction {
         // Taken now, before the next dictation can begin its own. Dropped
         // unused on every early return below, which cancels it.
         let cleanup = crate::dictation_cleanup::take();
+        let this_session = RECORDING_SESSION.load(Ordering::SeqCst);
+        let finishing = Finishing::new(this_session);
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone(), Arc::clone(&tm));
+            let _finishing = finishing;
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -849,16 +934,15 @@ impl ShortcutAction for TranscribeAction {
                         }
                     };
 
-                    if rm.was_cancelled_since(cancel_generation) {
-                        debug!("Transcription operation cancelled before output handling");
-                        utils::hide_recording_overlay(&ah);
-                        set_tray_state(&ah, TrayIconState::Idle);
-                        return;
-                    }
+                    // No cancel check from here on: once stopped, the X
+                    // skips the processing but never drops the text
+                    // (`skip_processing`), and a cancel of a newer
+                    // recording must not drop this one.
 
                     match transcription_result {
                         Ok(Transcription {
                             text: transcription,
+                            raw: raw_transcription,
                             language,
                         }) => {
                             debug!(
@@ -866,6 +950,9 @@ impl ShortcutAction for TranscribeAction {
                                 transcription_time.elapsed(),
                                 utils::redact_text(&transcription)
                             );
+                            if crate::test_mic::active() {
+                                log::info!("Test mode, transcript: {transcription}");
+                            }
 
                             let cleaning = cleanup.is_some();
                             if post_process || cleaning {
@@ -875,18 +962,30 @@ impl ShortcutAction for TranscribeAction {
                                     show_processing_overlay(&ah);
                                 }
                             }
+                            // With the cleanup, paste a draft at once and
+                            // clean its end in place (`instant_paste`).
+                            let instant = match cleaning {
+                                true => {
+                                    let ah = ah.clone();
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        crate::instant_paste::InstantPaste::at_stop(&ah, stop_time)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                }
+                                false => None,
+                            };
+                            let on_draft = instant.as_ref().map(|i| i.on_draft());
                             let output = async {
                                 match cleanup {
                                     Some(cleanup) => {
-                                        let cleaned = cleanup.finish(transcription.clone()).await;
-                                        ProcessedTranscription {
-                                            final_text: cleaned
-                                                .clone()
-                                                .unwrap_or_else(|| transcription.clone()),
-                                            post_process_failed: cleaned.is_none(),
-                                            post_processed_text: cleaned,
-                                            post_process_prompt: None,
-                                        }
+                                        let outcome = cleanup
+                                            .finish(transcription.clone(), on_draft, move || {
+                                                skipped(this_session)
+                                            })
+                                            .await;
+                                        cleanup_output(&transcription, outcome)
                                     }
                                     None => {
                                         process_transcription_output(
@@ -898,23 +997,22 @@ impl ShortcutAction for TranscribeAction {
                                     }
                                 }
                             };
-                            let Some(processed) = complete_unless_cancelled(output, || {
-                                rm.was_cancelled_since(cancel_generation)
-                            })
-                            .await
-                            else {
-                                debug!("Transcription operation cancelled during output handling");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
-                            };
-
-                            if rm.was_cancelled_since(cancel_generation) {
-                                debug!("Transcription operation cancelled before paste");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
-                            }
+                            // The X skips the processing: the transcript
+                            // goes in as it is, never nothing.
+                            let processed =
+                                complete_unless_cancelled(output, || skipped(this_session))
+                                    .await
+                                    .unwrap_or_else(|| {
+                                        info!(
+                                            "Dictation: processing skipped; pasting the transcript"
+                                        );
+                                        ProcessedTranscription {
+                                            final_text: transcription.clone(),
+                                            post_processed_text: None,
+                                            post_process_prompt: None,
+                                            post_process_failed: false,
+                                        }
+                                    });
 
                             // Save to history if WAV was saved
                             if wav_saved {
@@ -931,6 +1029,21 @@ impl ShortcutAction for TranscribeAction {
                                     // "Your data": the user's own recordings, kept on
                                     // this Mac, and the words dictated so far.
                                     Ok(entry) => {
+                                        // The app the text goes into, for
+                                        // `sokki search --app` (local_index.rs).
+                                        hm.set_target_app(
+                                            entry.id,
+                                            crate::autocorrect::front_app_name().as_deref(),
+                                        );
+                                        crate::local_index::refresh(&ah);
+                                        crate::hooks::dictation_done(
+                                            entry.id,
+                                            entry
+                                                .post_processed_text
+                                                .as_deref()
+                                                .unwrap_or(&entry.transcription_text),
+                                            entry.language.as_deref(),
+                                        );
                                         crate::milestones::add_words(
                                             &ah,
                                             &entry.transcription_text,
@@ -948,17 +1061,13 @@ impl ShortcutAction for TranscribeAction {
 
                             // The user's hook only changes what gets pasted;
                             // history above keeps the text as produced.
-                            let Some(final_text) = complete_unless_cancelled(
+                            let unhooked = processed.final_text.clone();
+                            let final_text = complete_unless_cancelled(
                                 crate::transcription_hook::apply(&ah, processed.final_text),
-                                || rm.was_cancelled_since(cancel_generation),
+                                || skipped(this_session),
                             )
                             .await
-                            else {
-                                debug!("Transcription operation cancelled during hook");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
-                            };
+                            .unwrap_or(unhooked);
 
                             if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
@@ -966,7 +1075,7 @@ impl ShortcutAction for TranscribeAction {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let post_process_failed = processed.post_process_failed;
-                                let rm_for_paste = Arc::clone(&rm);
+                                let cleaned_text = processed.post_processed_text.clone();
                                 // Taken before the paste thread exists, and so
                                 // before the next session can start.
                                 let session = RECORDING_SESSION.load(Ordering::SeqCst);
@@ -975,28 +1084,69 @@ impl ShortcutAction for TranscribeAction {
                                 std::thread::Builder::new()
                                     .name("paste".into())
                                     .spawn(move || {
-                                        if rm_for_paste.was_cancelled_since(cancel_generation) {
-                                            debug!(
-                                                "Transcription operation cancelled before paste"
-                                            );
-                                            utils::hide_recording_overlay(&ah_clone);
-                                            set_tray_state(&ah_clone, TrayIconState::Idle);
-                                            return;
-                                        }
-
                                         // A new session may have taken over the
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                                        let pasted = if crate::test_mic::active() {
-                                            log::info!(
-                                                "Test mode, not pasted ({:?} after the stop): {final_text}",
-                                                stop_time.elapsed()
-                                            );
-                                            Ok(utils::PasteOutcome::Pasted)
-                                        } else {
-                                            utils::paste(final_text, ah_clone.clone())
+                                        // "Keep what I write" notes what was dictated
+                                        // into the field (nothing when it's off).
+                                        crate::journal::note_dictation(
+                                            &raw_transcription,
+                                            &final_text,
+                                        );
+                                        // The draft is in the field already:
+                                        // only its end is cleaned in place.
+                                        let to_paste = match &instant {
+                                            Some(i) => i.finish(
+                                                final_text,
+                                                cleaned_text.as_deref(),
+                                            ),
+                                            None => Some(final_text),
                                         };
+                                        let pasted = match to_paste {
+                                            None if instant
+                                                .as_ref()
+                                                .is_some_and(|i| i.unread()) =>
+                                            {
+                                                Ok(utils::PasteOutcome::Unconfirmed)
+                                            }
+                                            None => Ok(utils::PasteOutcome::Pasted),
+                                            Some(final_text)
+                                                if crate::test_mic::active()
+                                                    && !crate::test_mic::real_paste()
+                                                    && crate::paste_tx::test_reader_delay()
+                                                        .is_none() =>
+                                            {
+                                                log::info!(
+                                                    "Test mode, not pasted ({:?} after the stop): {final_text}",
+                                                    stop_time.elapsed()
+                                                );
+                                                Ok(utils::PasteOutcome::Pasted)
+                                            }
+                                            Some(final_text) => {
+                                                if crate::test_mic::real_paste() {
+                                                    // Wall clock of the stop, so a night test can
+                                                    // time stop → text in the target app.
+                                                    let stop_ms = std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .unwrap_or_default()
+                                                        .saturating_sub(stop_time.elapsed())
+                                                        .as_millis();
+                                                    log::info!(
+                                                        "Test mode, pasting ({:?} after the stop, stop at {stop_ms} ms): {final_text}",
+                                                        stop_time.elapsed()
+                                                    );
+                                                }
+                                                utils::paste(final_text, ah_clone.clone())
+                                            }
+                                        };
+                                        if crate::test_mic::active() {
+                                            log::info!(
+                                                "Test mode, paste outcome {:?} ({} ms after the stop)",
+                                                pasted,
+                                                stop_time.elapsed().as_millis()
+                                            );
+                                        }
                                         let (outcome, notice) =
                                             match pasted {
                                                 Ok(utils::PasteOutcome::Pasted) => {
@@ -1026,8 +1176,31 @@ impl ShortcutAction for TranscribeAction {
                                                         NoticeSource::Dictation,
                                                     )),
                                                 ),
+                                                // Never the old clipboard: the
+                                                // text waits there for ⌘V.
+                                                Ok(utils::PasteOutcome::Unconfirmed) => {
+                                                    crate::usage::dictation_problem(
+                                                        &ah_clone,
+                                                        "paste_not_read",
+                                                        sample_count,
+                                                        stop_time,
+                                                    );
+                                                    (
+                                                        TranscriptionOutcome::Failed,
+                                                        Some(Notice::new(
+                                                            NoticeCode::PasteUnconfirmed,
+                                                            NoticeSource::Dictation,
+                                                        )),
+                                                    )
+                                                }
                                                 Err(e) => {
                                                     error!("Failed to paste transcription: {}", e);
+                                                    crate::usage::dictation_problem(
+                                                        &ah_clone,
+                                                        "paste_failed",
+                                                        sample_count,
+                                                        stop_time,
+                                                    );
                                                     (
                                                         TranscriptionOutcome::Failed,
                                                         Some(Notice::new(
@@ -1074,16 +1247,13 @@ impl ShortcutAction for TranscribeAction {
                             }
                         }
                         Err(err) => {
-                            if rm.was_cancelled_since(cancel_generation) {
-                                debug!(
-                                    "Transcription operation cancelled after transcription error"
-                                );
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
-                            }
-
                             error!("Transcription failed: {}", err);
+                            crate::usage::dictation_problem(
+                                &ah,
+                                "transcription_failed",
+                                sample_count,
+                                stop_time,
+                            );
                             notices::raise(
                                 &ah,
                                 Notice::new(
@@ -1170,14 +1340,14 @@ impl ShortcutAction for TestAction {
     }
 }
 
-/// True while a meeting recording is running (macOS only).
+/// True while a meeting recording is running (macOS, Windows).
 pub(crate) fn meeting_recording(app: &AppHandle) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(meetings)]
     {
         app.state::<std::sync::Arc<crate::meeting::MeetingManager>>()
             .is_recording()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(meetings))]
     {
         let _ = app;
         false
@@ -1190,11 +1360,17 @@ struct MeetingAction;
 
 impl ShortcutAction for MeetingAction {
     fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
-        #[cfg(target_os = "macos")]
-        crate::meeting::toggle_meeting(app, "the meeting shortcut");
-        #[cfg(not(target_os = "macos"))]
+        // A question top right ("Call in Zoom", a calendar reminder, "Call
+        // ended") takes the key as its answer (docs/design/meeting-events.md,
+        // D4); its button shows the key.
+        #[cfg(meetings)]
+        if !crate::meeting::prompt::answer_by_key() && !crate::meeting::reminder::answer_by_key(app)
+        {
+            crate::meeting::toggle_meeting(app, "the meeting shortcut");
+        }
+        #[cfg(not(meetings))]
         log::info!(
-            "Meeting recording is only available on macOS ({})",
+            "Meeting recording is only available on macOS and Windows ({})",
             app.package_info().name
         );
     }
@@ -1233,10 +1409,14 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
+        cleanup_output, skip_processing, skipped, Finishing, FINISHING, RECORDING_SESSION,
+    };
+    use super::{
         complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
         post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
         strip_think_block, PostProcessOutcome,
     };
+    use crate::dictation_cleanup::Cleanup;
     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
     use std::future;
     use std::io::{Read, Write};
@@ -1423,5 +1603,45 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    /// 2.12.2026: the X during "Verarbeite …" dropped a two-minute
+    /// dictation. Once stopped, the X skips the processing and never drops
+    /// the text; while a newer recording runs, it cancels that one instead.
+    #[test]
+    fn the_x_after_the_stop_skips_processing_instead_of_dropping_the_text() {
+        let session = RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let _f = Finishing::new(session);
+            assert!(!skipped(session));
+            assert!(skip_processing());
+            assert!(skipped(session));
+            // A newer recording starts: the X belongs to it now.
+            RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+            assert!(!skip_processing());
+        }
+        // Finished: nothing left to skip.
+        assert_eq!(FINISHING.load(Ordering::SeqCst), 0);
+        assert!(!skip_processing());
+    }
+
+    #[test]
+    fn a_skipped_or_late_cleanup_still_pastes_text() {
+        let raw = "äh also der rohe Text";
+        let skipped = cleanup_output(raw, Cleanup::Skipped);
+        assert_eq!(skipped.final_text, raw);
+        assert!(!skipped.post_process_failed);
+        let late = cleanup_output(raw, Cleanup::Late("Also der Text.\n\nrest".into()));
+        assert_eq!(late.final_text, "Also der Text.\n\nrest");
+        assert_eq!(
+            late.post_processed_text.as_deref(),
+            Some("Also der Text.\n\nrest")
+        );
+        assert!(!late.post_process_failed);
+        let failed = cleanup_output(raw, Cleanup::Failed);
+        assert_eq!(failed.final_text, raw);
+        assert!(failed.post_process_failed);
+        let done = cleanup_output(raw, Cleanup::Cleaned("Also der Text.".into()));
+        assert_eq!(done.final_text, "Also der Text.");
     }
 }

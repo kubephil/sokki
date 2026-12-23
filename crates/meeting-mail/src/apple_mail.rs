@@ -9,10 +9,18 @@
 //! the outbox is empty, so it is left as it was.
 //!
 //! Every value goes to the script as an argument (`on run argv`), never
-//! pasted into the script text, so no subject or name can change the script.
+//! pasted into the script text, so no subject, name or path can change the
+//! script.
+//!
+//! An attachment (the transcript) is written to a fresh folder in the temp
+//! directory under its own name, which Mail shows, and added to the message
+//! by path. Mail reads the file while it sends, so the script then waits for
+//! the outbox to empty before the folder is removed.
 
+use crate::files::AttachmentFiles;
 use crate::{parse_mailbox, Mail, MailSender, SendError};
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,11 +34,24 @@ const SEND: &[&str] = &[
     "  set theBody to item 2 of argv",
     "  set theSender to item 3 of argv",
     "  set quitAfter to item 4 of argv",
+    // Paths of files to attach, separated by linefeeds; "" for none.
+    "  set thePaths to paragraphs of (item 5 of argv)",
+    "  set theFiles to {}",
+    "  repeat with p in thePaths",
+    "    if (p as text) is not \"\" then set end of theFiles to ((POSIX file (p as text)) as alias)",
+    "  end repeat",
     "  tell application \"Mail\"",
     "    if (count of accounts) is 0 then error \"no account\" number 9001",
     "    set msg to make new outgoing message with properties {subject:theSubject, content:theBody, visible:false}",
     "    if theSender is not \"\" then set sender of msg to theSender",
-    "    set i to 5",
+    "    repeat with f in theFiles",
+    "      tell content of msg",
+    "        make new attachment with properties {file name:(contents of f)} at after the last paragraph",
+    "      end tell",
+    "    end repeat",
+    // Mail adds attachments in the background; sending at once can drop them.
+    "    if (count of theFiles) > 0 then delay 1",
+    "    set i to 6",
     "    repeat while i < (count of argv)",
     "      set theName to item i of argv",
     "      set theAddress to item (i + 1) of argv",
@@ -45,13 +66,15 @@ const SEND: &[&str] = &[
     "    end repeat",
     "    set ok to send msg",
     "    if not ok then error \"Mail refused to send\" number 9002",
-    "    if quitAfter is \"1\" then",
+    // Wait for the outbox when Mail is quit after, or when it still has to
+    // read an attachment that is deleted after this script.
+    "    if quitAfter is \"1\" or (count of theFiles) > 0 then",
     "      repeat 60 times",
     "        if (count of messages of outbox) is 0 then exit repeat",
     "        delay 1",
     "      end repeat",
-    "      quit",
     "    end if",
+    "    if quitAfter is \"1\" then quit",
     "  end tell",
     "  return \"sent\"",
     "end run",
@@ -61,13 +84,26 @@ const ACCOUNTS: &[&str] = &[
     "on run argv",
     "  set out to \"\"",
     "  tell application \"Mail\"",
+    // One account Mail can't describe (no address, an odd account type)
+    // must not hide the others (Robin's Mac, 2026-11-25: error -1700).
     "    repeat with a in accounts",
-    "      if enabled of a then",
-    "        set fullName to full name of a",
-    "        repeat with addr in (email addresses of a)",
-    "          set out to out & addr & tab & fullName & linefeed",
-    "        end repeat",
-    "      end if",
+    "      try",
+    "        if enabled of a then",
+    "          set fullName to \"\"",
+    "          try",
+    "            set fullName to (full name of a) as text",
+    "          end try",
+    "          set addrs to {}",
+    "          try",
+    "            set addrs to email addresses of a",
+    "          end try",
+    "          repeat with addr in addrs",
+    "            try",
+    "              set out to out & ((contents of addr) as text) & tab & fullName & linefeed",
+    "            end try",
+    "          end repeat",
+    "        end if",
+    "      end try",
     "    end repeat",
     "  end tell",
     "  return out",
@@ -205,18 +241,34 @@ impl MailSender for AppleMail {
             return Err(SendError::Failed("no recipients".into()));
         }
         let quit_after = if mail_running() { "0" } else { "1" };
-        let mut args = vec![
-            mail.subject.clone(),
-            mail.body.clone(),
-            mail.from.clone().unwrap_or_default(),
-            quit_after.to_string(),
-        ];
-        for r in &mail.to {
-            args.push(r.name.clone().unwrap_or_default());
-            args.push(r.email.clone());
-        }
-        run(SEND, &args).map(|_| ())
+        let files = AttachmentFiles::write(&mail.attachments)
+            .map_err(|e| SendError::Failed(format!("attachment: {e}")))?;
+        let args = send_args(mail, quit_after, &files.paths);
+        let sent = run(SEND, &args).map(|_| ());
+        drop(files);
+        sent
     }
+}
+
+/// The SEND script's arguments: subject, body, sender, quit after, the
+/// attachments' paths (one per line), then name and address per recipient.
+fn send_args(mail: &Mail, quit_after: &str, paths: &[PathBuf]) -> Vec<String> {
+    let mut args = vec![
+        mail.subject.clone(),
+        mail.body.clone(),
+        mail.from.clone().unwrap_or_default(),
+        quit_after.to_string(),
+        paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ];
+    for r in &mail.to {
+        args.push(r.name.clone().unwrap_or_default());
+        args.push(r.email.clone());
+    }
+    args
 }
 
 fn mail_running() -> bool {
@@ -289,6 +341,7 @@ fn classify(stderr: &str) -> SendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Attachment;
 
     #[test]
     fn reply_lines_are_parsed() {
@@ -318,6 +371,58 @@ mod tests {
             SendError::Timeout
         );
         assert!(matches!(classify("something else"), SendError::Failed(_)));
+    }
+
+    #[test]
+    fn attachments_go_as_files_by_path() {
+        let mail = Mail {
+            from: None,
+            to: vec![crate::Recipient {
+                name: Some("Anna".into()),
+                email: "anna@example.com".into(),
+            }],
+            subject: "Notizen: Sync".into(),
+            body: "Hier.".into(),
+            html: None,
+            attachments: vec![
+                Attachment {
+                    file_name: "Sync 2026-11-29 Transkript.txt".into(),
+                    content: "[00:01] Anna: Hallo.\n".into(),
+                },
+                Attachment {
+                    file_name: "../evil\nname.txt".into(),
+                    content: "x".into(),
+                },
+            ],
+        };
+        let files = AttachmentFiles::write(&mail.attachments).unwrap();
+        assert_eq!(files.paths.len(), 2);
+        assert!(files.paths[0].ends_with("Sync 2026-11-29 Transkript.txt"));
+        assert_eq!(
+            std::fs::read_to_string(&files.paths[0]).unwrap(),
+            "[00:01] Anna: Hallo.\n"
+        );
+        assert!(files.paths[1].ends_with("evilname.txt"));
+        let dir = files.dir.clone().unwrap();
+        assert!(files.paths.iter().all(|p| p.starts_with(&dir)));
+
+        let args = send_args(&mail, "0", &files.paths);
+        assert_eq!(args[4].lines().count(), 2);
+        assert_eq!(
+            args[4].lines().next().unwrap(),
+            files.paths[0].to_str().unwrap()
+        );
+        assert_eq!(&args[5..], ["Anna", "anna@example.com"]);
+        let script = SEND.join("\n");
+        assert!(script.contains("make new attachment with properties {file name:"));
+        assert!(script.contains("at after the last paragraph"));
+        assert!(script.contains("set i to 6"));
+
+        drop(files);
+        assert!(!dir.exists(), "the temp folder is removed");
+
+        let none = send_args(&mail, "1", &[]);
+        assert_eq!(none[4], "");
     }
 
     /// The scripts compile against Mail's dictionary (no Apple event is

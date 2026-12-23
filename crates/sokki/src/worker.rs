@@ -26,6 +26,22 @@ pub fn main(id: &str) -> i32 {
             emit(serde_json::json!({ "done": true }));
             0
         }
+        Err(e) if e.downcast_ref::<sokki_engine::NoSpeech>().is_some() => {
+            // Nobody spoke (a yes on a call's waiting room, a mistaken
+            // start): no note, and the meeting leaves the list, as on the
+            // Mac (docs/research/empty-meetings-2026-11.md). One that
+            // already has a note keeps it.
+            let store = Store::new(crate::paths::meetings_dir());
+            let has_note = store.get(id).is_ok_and(|r| r.note_path.is_some());
+            if has_note {
+                let _ = store.update(id, |r| r.status = Status::Done);
+            } else {
+                log::info!("Meeting {id}: no speech, removed");
+                let _ = std::fs::remove_dir_all(store.dir(id));
+            }
+            emit(serde_json::json!({ "empty": true }));
+            0
+        }
         Err(e) => {
             let msg = format!("{e:#}");
             log::error!("Meeting {id} failed: {msg}");
@@ -83,9 +99,10 @@ fn run(id: &str) -> Result<()> {
     // backends (Vulkan if a GPU is there, else CPU).
     emit(serde_json::json!({ "stage": "preparing" }));
     let models = crate::paths::models_dir();
-    let mut transcriber = sokki_engine::asr::LocalTranscriber::load(
-        &crate::models::ensure(&crate::models::PARAKEET, |_, _| {})?,
-    )?;
+    let mut transcriber = sokki_engine::asr::LocalTranscriber::load(&crate::models::ensure(
+        &crate::models::PARAKEET,
+        |_, _| {},
+    )?)?;
     let lang = cfg.dictation.language.trim();
     if !lang.is_empty() {
         transcriber.set_language(Some(lang.to_string()));
@@ -108,8 +125,16 @@ fn run(id: &str) -> Result<()> {
         }
     };
     let profiles = diarize::VoiceProfiles::open(crate::paths::voice_profiles()).ok();
+    // Linux has no calendar, so no guest list to weigh a match by
+    // (`voices::NOT_INVITED` applies on the Mac and Windows only).
     let namer = |_t: TrackKind, _c: &str, e: Option<&[f32]>| -> Option<String> {
-        profiles.as_ref()?.identify(e?).map(|(name, _)| name)
+        let p = profiles.as_ref()?;
+        let m =
+            sokki_engine::voices::match_voice(&p.scores(e?), p.threshold(), None, |_| Vec::new());
+        if m.best.is_some() {
+            log::info!("Meeting {}: a speaker: {}", record.id, m.describe());
+        }
+        m.name
     };
     let progress = |stage: sokki_engine::Stage, p: Option<f32>| {
         emit(serde_json::json!({ "stage": stage.as_str(), "progress": p }));
@@ -124,6 +149,9 @@ fn run(id: &str) -> Result<()> {
             warnings,
             // The Linux worker is a separate process; live pieces come later.
             live: None,
+            id: Some(record.id.clone()),
+            meeting_dir: Some(dir.clone()),
+            own_notes: None,
         },
         sokki_engine::Deps {
             transcriber: &transcriber,
@@ -132,6 +160,9 @@ fn run(id: &str) -> Result<()> {
             namer: Some(&namer),
             progress: &progress,
             hold_summary: None,
+            transcript_ready: None,
+            own_notes_now: None,
+            is_word: None,
         },
         &cfg.engine(),
     )?;

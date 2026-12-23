@@ -1,7 +1,7 @@
 use crate::audio_toolkit::chunking;
 use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
+    apply_custom_words, apply_heard_as, detect_output_language, normalize_transcription_output,
+    remove_filler_words, swap_words, OutputLanguageEvidence,
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
@@ -34,7 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
+use transcribe_cpp::{Backend, RunOptions, Task, Transcript, TranscriptStyle};
 
 mod chunked;
 mod job;
@@ -68,8 +68,16 @@ pub struct ModelStateEvent {
 /// volatile suffix the model may still rewrite.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamTextEvent {
+    /// Paragraphs the dictation cleanup has finished, shown before
+    /// `committed` (`dictation_cleanup`); empty without the cleanup.
+    #[serde(default)]
+    pub cleaned: String,
     pub committed: String,
     pub tentative: String,
+    /// The dictation cleanup runs: the raw words show dimmed and upright
+    /// until they are cleaned, instead of italic.
+    #[serde(default)]
+    pub cleanup: bool,
 }
 
 /// Phase of the streaming overlay card, emitted to drive its UI state.
@@ -132,6 +140,10 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Set the moment the user stops the recording, before its last audio
+    /// arrives: the live text is no longer shown, so no more previews are
+    /// decoded and the last chunk starts at once.
+    stopping: AtomicBool,
 }
 
 /// One streaming worker's command channel.
@@ -147,6 +159,7 @@ impl StreamRouter {
         Self {
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            stopping: AtomicBool::new(false),
         }
     }
 
@@ -160,6 +173,7 @@ impl StreamRouter {
             tx,
             cancelled: Arc::clone(&cancelled),
         });
+        self.stopping.store(false, Ordering::Relaxed);
         self.open.store(true, Ordering::Relaxed);
         (rx, cancelled)
     }
@@ -192,6 +206,16 @@ impl StreamRouter {
     /// Whether a stream is pending or active.
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
+    }
+
+    /// The user stopped the recording: its remaining audio still arrives
+    /// and is decoded, but no more live previews are.
+    pub fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 }
 
@@ -1014,6 +1038,7 @@ impl TranscriptionManager {
             self.maybe_unload_immediately("empty audio");
             return Ok(Transcription {
                 text: String::new(),
+                raw: String::new(),
                 language: None,
             });
         }
@@ -1026,6 +1051,7 @@ impl TranscriptionManager {
         let language = outcome
             .setup
             .spoken_language(outcome.model_detected_language.as_deref());
+        let raw = outcome.text.trim().to_string();
         let final_result = finish_text(outcome, &settings);
 
         let translation_note = if settings.translate_to_english {
@@ -1057,6 +1083,7 @@ impl TranscriptionManager {
 
         Ok(Transcription {
             text: final_result,
+            raw,
             language: Some(language),
         })
     }
@@ -1246,6 +1273,8 @@ struct BatchContext {
 /// A finished transcription.
 pub struct Transcription {
     pub text: String,
+    /// The speech model's own text, before filler removal and word fixes.
+    pub raw: String,
     /// The language it ran in and how that was chosen; `None` when there was
     /// no audio to run.
     pub language: Option<LanguageDecision>,
@@ -1380,15 +1409,20 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
         task: run_plan.task,
         language: run_plan.language,
         target_language: run_plan.target_language,
-        vocabulary: vocabulary_for_model(info.supports_vocabulary, &settings.custom_words),
+        vocabulary: vocabulary_for_model(info.supports_vocabulary, &settings.all_vocabulary()),
+        transcript_style: transcript_style_for_model(
+            info.supports_transcript_style,
+            settings.filler_word_removal_enabled,
+        ),
         ..Default::default()
     };
 
     debug!(
-        "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}",
+        "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}, style={:?}",
         run_options.task,
         run_options.language,
-        run_options.vocabulary.len()
+        run_options.vocabulary.len(),
+        run_options.transcript_style
     );
 
     RunSetup {
@@ -1433,13 +1467,9 @@ fn agreed_language(transcripts: &[Transcript]) -> Option<String> {
 }
 
 fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
-    // The committed part is final: the dictation's cleanup starts on it.
-    crate::dictation_cleanup::live_text(committed);
-    let _ = StreamTextEvent {
-        committed: committed.to_string(),
-        tentative: tentative.to_string(),
-    }
-    .emit(app_handle);
+    // The committed part is final: the dictation's cleanup starts on it, and
+    // what it has cleaned already shows in its place.
+    let _ = crate::dictation_cleanup::live_text(committed, tentative).emit(app_handle);
 }
 
 fn lock_perf(perf: &Mutex<StreamPerf>) -> MutexGuard<'_, StreamPerf> {
@@ -1618,6 +1648,18 @@ fn with_model_detected_language(
 /// Custom words for transcribe-cpp's `vocabulary` slot, in priority order.
 /// Empty for models without Feature::Vocabulary, which would warn on every run
 /// and rely on fuzzy correction instead.
+/// The clean style where the model has one and the user removes fillers:
+/// Cohere Transcribe 2 keeps every "ähm" in its default (verbatim) style. Clean
+/// cut fillers on a real German/English call from 102 to 9 with no word
+/// error added (WER 7.2% -> 7.0%, docs/research/transcription-quality-2026-12.md).
+fn transcript_style_for_model(supports_style: bool, remove_fillers: bool) -> TranscriptStyle {
+    if supports_style && remove_fillers {
+        TranscriptStyle::Clean
+    } else {
+        TranscriptStyle::Default
+    }
+}
+
 fn vocabulary_for_model(supports_vocabulary: bool, custom_words: &[String]) -> Vec<String> {
     if supports_vocabulary {
         custom_words.to_vec()
@@ -1725,14 +1767,21 @@ fn post_process_transcription_text(
             None => raw,
         };
 
-        let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
-            apply_custom_words(
-                &raw,
-                &settings.custom_words,
-                settings.word_correction_threshold,
-            )
-        } else {
-            raw
+        // Exact "heard as" fixes first (learned, never fuzzy), then the swap
+        // by sound and spelling, unless the model got the words as a prompt.
+        let raw = apply_heard_as(&raw, &settings.heard_as_pairs());
+        let swap = swap_words(
+            &settings.custom_words,
+            &settings.meetings.glossary,
+            &settings.vocabulary_learned,
+        );
+        // The swap needs the word lists as its guard; without them it would
+        // overwrite real words, so it waits for them (word_lists.rs).
+        let corrected = match crate::word_lists::get() {
+            Some(lists) if !swap.is_empty() && !custom_words_already_prompted => {
+                apply_custom_words(&raw, &swap, settings.word_correction_threshold, &lists)
+            }
+            _ => raw,
         };
 
         let without_fillers = remove_filler_words(
@@ -1987,6 +2036,25 @@ fn gpu_device_options(engine: &EngineSupervisor) -> Vec<GpuDeviceOption> {
         .collect()
 }
 
+/// The GPUs the engine can use: name, whether it shares the computer's
+/// memory (integrated, Apple Silicon), and its own memory in MB (0 when the
+/// backend doesn't say). For the default speech model (`crate::machine`).
+pub fn gpu_details(tm: &TranscriptionManager) -> Vec<(String, bool, u64)> {
+    transcribe_compute_devices(&tm.engine)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(DeviceInfo::is_gpu)
+        .map(|d| {
+            let integrated = matches!(d.device_type, transcribe_cpp::DeviceType::Igpu);
+            (
+                d.label().to_string(),
+                integrated,
+                d.memory_total / (1024 * 1024),
+            )
+        })
+        .collect()
+}
+
 #[derive(Serialize, Clone, Debug, Type)]
 pub struct AvailableAccelerators {
     pub transcribe: Vec<String>,
@@ -2009,6 +2077,13 @@ mod tests {
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
+    }
+
+    #[test]
+    fn clean_style_only_where_the_model_has_it_and_fillers_go() {
+        assert_eq!(transcript_style_for_model(true, true), TranscriptStyle::Clean);
+        assert_eq!(transcript_style_for_model(true, false), TranscriptStyle::Default);
+        assert_eq!(transcript_style_for_model(false, true), TranscriptStyle::Default);
     }
 
     #[test]

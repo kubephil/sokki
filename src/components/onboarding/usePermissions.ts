@@ -22,11 +22,15 @@ export interface Permissions {
   accessibility: PermissionStatus;
   /** The first check is done. */
   checked: boolean;
-  /** Screen Recording, for a meeting with its screen (macOS). */
-  screen: PermissionStatus;
   /** System Audio Recording (macOS). macOS can't say whether it was
    * allowed, so "granted" means it was asked. */
   systemSound: PermissionStatus;
+  /** Screen Recording (macOS, meetings): optional, never needed to go on
+   * (Robin 8.12.2026: "Im Idealfall holen wir uns das go dafür beim
+   * Onboarding … falls der User die Erlaubnis nicht gibt, dann müssen wir
+   * auch Ruhe geben"). Allowing it makes macOS quit and reopen Sokki; setup
+   * comes back on this screen. */
+  screen: PermissionStatus;
   /** Something still needs allowing for these uses (decided by the first
    * check, so the screen stays in the flow once everything is allowed). */
   neededFor: (uses: Uses) => boolean;
@@ -40,17 +44,35 @@ export interface Permissions {
   accessibilityRetry: boolean;
   requestMicrophone: () => Promise<void>;
   requestAccessibility: () => Promise<void>;
-  requestScreen: () => Promise<void>;
   requestSystemSound: () => Promise<void>;
+  requestScreen: () => Promise<void>;
 }
 
 const MAX_POLLING_ERRORS = 3;
 // No answer seen this long after asking: offer the button again.
 const WAITING_TIMEOUT_MS = 15_000;
 
+/**
+ * Test mode (`SOKKI_TEST_FIRST_RUN`, scripts/test-first-run.sh): macOS is
+ * never asked; nothing is allowed at first and asking allows it at once.
+ */
+const simulated = {
+  on: null as Promise<boolean> | null,
+  acc: false,
+  mic: false,
+  screen: false,
+};
+const isSimulated = () =>
+  (simulated.on ??= commands.testSimulatedPermissions().catch(() => false));
+
 /** macOS's answers: `[accessibility, microphone]`. */
-const readMac = () =>
-  Promise.all([checkAccessibilityPermission(), checkMicrophonePermission()]);
+const readMac = async (): Promise<[boolean, boolean]> =>
+  (await isSimulated())
+    ? [simulated.acc, simulated.mic]
+    : Promise.all([
+        checkAccessibilityPermission(),
+        checkMicrophonePermission(),
+      ]);
 
 const currentPlatform = (): PermissionPlatform => {
   const p = platform();
@@ -70,39 +92,46 @@ export const usePermissions = (preview: boolean): Permissions => {
   const [microphone, setMicrophone] = useState<PermissionStatus>("checking");
   const [accessibility, setAccessibility] =
     useState<PermissionStatus>("checking");
-  const [screen, setScreen] = useState<PermissionStatus>("checking");
   const systemSoundAsked = useOnboardingStore((s) => s.systemSoundAsked);
   const setOnboarding = useOnboardingStore((s) => s.set);
   const systemSound: PermissionStatus = systemSoundAsked ? "granted" : "needed";
+  const [screen, setScreen] = useState<PermissionStatus>("checking");
   /** The first check's answers: what the flow shows doesn't change later. */
   const [first, setFirst] = useState<{
     mic: boolean;
     acc: boolean;
-    screen: boolean;
     sound: boolean;
+    screen?: boolean;
   } | null>(null);
   const [microphoneAsked, setMicrophoneAsked] = useState(false);
   const [accessibilityRetry, setAccessibilityRetry] = useState(false);
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   /** What was asked for: polling ends once those are allowed. */
-  const askedRef = useRef({ mic: false, acc: false, scr: false });
+  const askedRef = useRef({ mic: false, acc: false });
   const errorCountRef = useRef(0);
 
   const isMacOS = os === "macos";
   const isWindows = os === "windows";
+  // Typo fixes read the field you type in, through Accessibility, like
+  // dictation's paste; only dictation and meetings listen.
+  const needsMic = (uses: Uses) => uses.dictation || uses.meetings;
+  const needsAcc = (uses: Uses) => uses.dictation || uses.autocorrect;
   const allGrantedFor = (uses: Uses) =>
     isMacOS
-      ? microphone === "granted" &&
-        (!uses.dictation || accessibility === "granted") &&
-        (!uses.meetings || (screen === "granted" && systemSound === "granted"))
+      ? (!needsMic(uses) || microphone === "granted") &&
+        (!needsAcc(uses) || accessibility === "granted") &&
+        // Screen isn't asked in setup: the first "Meeting with screen" asks.
+        (!uses.meetings || systemSound === "granted")
       : isWindows
         ? microphone === "granted"
         : true;
   const neededFor = (uses: Uses) =>
     !!first &&
-    (!first.mic ||
-      (isMacOS && uses.dictation && !first.acc) ||
-      (isMacOS && uses.meetings && (!first.screen || !first.sound)));
+    ((needsMic(uses) && !first.mic) ||
+      (isMacOS && needsAcc(uses) && !first.acc) ||
+      (isMacOS && uses.meetings && !first.sound) ||
+      // Optional, but setup is where Sokki asks for it (Robin 8.12.2026).
+      (isMacOS && uses.meetings && first.screen === false));
 
   const hasWindowsMicrophoneAccess = useCallback(async () => {
     const status = await commands.getWindowsMicrophonePermissionStatus();
@@ -137,8 +166,8 @@ export const usePermissions = (preview: boolean): Permissions => {
       setFirst({
         mic: os === "other",
         acc: !isMacOS,
-        screen: !isMacOS,
         sound: !isMacOS,
+        screen: !isMacOS,
       });
       return;
     }
@@ -146,19 +175,21 @@ export const usePermissions = (preview: boolean): Permissions => {
       setAccessibility("granted");
       setMicrophone("granted");
       setScreen("granted");
-      setFirst({ mic: true, acc: true, screen: true, sound: true });
+      setFirst({ mic: true, acc: true, sound: true });
       return;
     }
     const check = async () => {
       if (isMacOS) {
         try {
           const [acc, mic] = await readMac();
-          const scr = await commands.screenPermission();
+          const scr = (await isSimulated())
+            ? simulated.screen
+            : await commands.screenPermission().catch(() => true);
           if (acc) await initializeAfterAccessibility();
           setAccessibility(acc ? "granted" : "needed");
           setMicrophone(mic ? "granted" : "needed");
           setScreen(scr ? "granted" : "needed");
-          setFirst({ mic, acc, screen: scr, sound: systemSoundAsked });
+          setFirst({ mic, acc, sound: systemSoundAsked, screen: scr });
           if (acc && mic) await onAllGranted();
         } catch (error) {
           console.error("Failed to check macOS permissions:", error);
@@ -166,12 +197,7 @@ export const usePermissions = (preview: boolean): Permissions => {
           setAccessibility("needed");
           setMicrophone("needed");
           setScreen("needed");
-          setFirst({
-            mic: false,
-            acc: false,
-            screen: false,
-            sound: systemSoundAsked,
-          });
+          setFirst({ mic: false, acc: false, sound: systemSoundAsked });
         }
         return;
       }
@@ -180,12 +206,12 @@ export const usePermissions = (preview: boolean): Permissions => {
       try {
         const mic = await hasWindowsMicrophoneAccess();
         setMicrophone(mic ? "granted" : "needed");
-        setFirst({ mic, acc: true, screen: true, sound: true });
+        setFirst({ mic, acc: true, sound: true });
         if (mic) await onAllGranted();
       } catch (error) {
         console.warn("Failed to check Windows microphone permissions:", error);
         setMicrophone("granted");
-        setFirst({ mic: true, acc: true, screen: true, sound: true });
+        setFirst({ mic: true, acc: true, sound: true });
         await onAllGranted();
       }
     };
@@ -207,15 +233,13 @@ export const usePermissions = (preview: boolean): Permissions => {
           return;
         }
         const [acc, mic] = await readMac();
-        const scr = await commands.screenPermission();
         setAccessibility((prev) => {
           if (acc && prev !== "granted") initializeAfterAccessibility();
           return acc ? "granted" : prev;
         });
         setMicrophone((prev) => (mic ? "granted" : prev));
-        setScreen((prev) => (scr ? "granted" : prev));
         const asked = askedRef.current;
-        if ((!asked.acc || acc) && (!asked.mic || mic) && (!asked.scr || scr)) {
+        if ((!asked.acc || acc) && (!asked.mic || mic)) {
           stopPolling();
           await onAllGranted();
         }
@@ -277,7 +301,8 @@ export const usePermissions = (preview: boolean): Permissions => {
   const requestAccessibility = async () => {
     if (preview) return;
     try {
-      await requestAccessibilityPermission();
+      if (await isSimulated()) simulated.acc = true;
+      else await requestAccessibilityPermission();
       askedRef.current.acc = true;
       setAccessibility("waiting");
       startPolling();
@@ -291,7 +316,8 @@ export const usePermissions = (preview: boolean): Permissions => {
     if (preview) return;
     try {
       // macOS prompts once; after that, only System Settings can allow it.
-      if (isWindows || microphoneAsked)
+      if (await isSimulated()) simulated.mic = true;
+      else if (isWindows || microphoneAsked)
         await commands.openMicrophonePrivacySettings();
       else {
         await requestMicrophonePermission();
@@ -311,28 +337,45 @@ export const usePermissions = (preview: boolean): Permissions => {
     }
   };
 
-  /** macOS shows its prompt (or System Settings); once allowed, macOS asks
-   * to quit and reopen Sokki, and the next start resumes here, welcomed back. */
+  // Screen Recording: macOS's prompt the first time, System Settings after
+  // that. The running Sokki may not see the grant until macOS reopens it,
+  // so the row waits; after the reopen setup comes back here, allowed.
+  const screenPoll = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(
+    () => () => {
+      if (screenPoll.current) clearInterval(screenPoll.current);
+    },
+    [],
+  );
   const requestScreen = async () => {
     if (preview) return;
-    try {
-      const r = await commands.requestScreenPermission();
-      if (r.status === "ok" && r.data) {
-        setScreen("granted");
-        return;
-      }
-      setOnboarding({ relaunchPending: true });
-      askedRef.current.scr = true;
-      setScreen("waiting");
-      startPolling();
-    } catch (error) {
-      console.error("Failed to request screen recording permission:", error);
-      notify({ title: t("onboarding.permissions.errors.requestFailed") });
+    if (await isSimulated()) {
+      simulated.screen = true;
+      setScreen("granted");
+      return;
     }
+    const r = await commands.requestScreenPermission();
+    if (r.status === "ok" && r.data) {
+      setScreen("granted");
+      return;
+    }
+    setScreen("waiting");
+    if (screenPoll.current) return;
+    screenPoll.current = setInterval(async () => {
+      if (await commands.screenPermission().catch(() => false)) {
+        setScreen("granted");
+        if (screenPoll.current) clearInterval(screenPoll.current);
+        screenPoll.current = null;
+      }
+    }, 1000);
   };
 
   const requestSystemSound = async () => {
     if (preview) return;
+    if (await isSimulated()) {
+      setOnboarding({ systemSoundAsked: true });
+      return;
+    }
     const r = await commands.requestSystemAudioPermission();
     if (r.status === "error") {
       console.error("Failed to ask for system sound:", r.error);
@@ -346,12 +389,11 @@ export const usePermissions = (preview: boolean): Permissions => {
     platform: os,
     microphone,
     accessibility,
-    screen,
     systemSound,
+    screen,
     checked:
       microphone !== "checking" &&
       accessibility !== "checking" &&
-      screen !== "checking" &&
       first !== null,
     neededFor,
     allGrantedFor,
@@ -359,7 +401,7 @@ export const usePermissions = (preview: boolean): Permissions => {
     accessibilityRetry,
     requestMicrophone,
     requestAccessibility,
-    requestScreen,
     requestSystemSound,
+    requestScreen,
   };
 };

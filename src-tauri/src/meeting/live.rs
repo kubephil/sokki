@@ -29,6 +29,25 @@ impl Live {
     /// Starts the session; `with_system`: system audio is recorded too.
     /// `dir`: the meeting's folder (scratch space for speaker detection).
     pub fn start(app: &AppHandle, with_system: bool, dir: &std::path::Path) -> Option<Self> {
+        Self::start_timed(
+            app,
+            with_system,
+            dir,
+            Box::new(|| TrackTiming {
+                mic_first_us: super::MIC_FIRST_US.load(Ordering::Relaxed),
+                system_first_us: super::SYSTEM_FIRST_US.load(Ordering::Relaxed),
+            }),
+        )
+    }
+
+    /// The same for a microphone that isn't this Mac's recorder (a meeting
+    /// the phone sends as it records): `timing` gives its start.
+    pub fn start_timed(
+        app: &AppHandle,
+        with_system: bool,
+        dir: &std::path::Path,
+        timing: Box<dyn Fn() -> TrackTiming + Send>,
+    ) -> Option<Self> {
         let transcriber = Arc::new(EngineTranscriber::new(app));
         // Speakers too, window by window, in the same worker process as
         // after the call. Off when speaker separation is off.
@@ -37,12 +56,24 @@ impl Live {
             .diarization_enabled
             .then(|| super::process::build_diarizer(app, &settings, dir, Default::default()).ok())
             .flatten();
+        // The newest speech gets its speaker from Sortformer's own stream
+        // (a worker process on the GPU), within seconds; the windows correct
+        // it. The quick voice match (`LazyVoices`) is off: on six real calls
+        // its first guess was right for only 10-87 % of lines, the stream's
+        // for 74-100 % on online calls (docs/research/live-speakers-2026-12.md).
+        let stream: Option<Box<dyn meeting_core::quick_speakers::SpeakerStream>> = diarizer
+            .as_ref()
+            .filter(|_| !crate::test_mic::no_stream())
+            .map(|_| {
+                Box::new(super::stream_worker::ChildStream::new(
+                    super::process::models_dir(app),
+                )) as Box<dyn meeting_core::quick_speakers::SpeakerStream>
+            });
+        let voices: Option<Box<dyn meeting_core::quick_speakers::VoiceEmbedder>> = None;
+        let _ = LazyVoices::new;
         let options = LiveOptions {
             with_system,
-            timing: Box::new(|| TrackTiming {
-                mic_first_us: super::MIC_FIRST_US.load(Ordering::Relaxed),
-                system_first_us: super::SYSTEM_FIRST_US.load(Ordering::Relaxed),
-            }),
+            timing,
             on_start: Box::new(lower_priority),
             now_us: Box::new(|| {
                 std::time::SystemTime::now()
@@ -53,6 +84,9 @@ impl Live {
             cut: CutConfig::default(),
             diarizer,
             stitch: Default::default(),
+            voices,
+            quick: Default::default(),
+            stream,
         };
         match LiveSession::start(transcriber.clone(), options) {
             Ok(session) => Some(Self {
@@ -83,18 +117,65 @@ impl Live {
     }
 }
 
+/// The speaker-embedding model, loaded on the live worker's voice thread
+/// the first time it is needed (never on the recording's start).
+struct LazyVoices {
+    models: std::path::PathBuf,
+    model: std::sync::OnceLock<Option<diarize::SpeakerEmbedder>>,
+}
+
+impl LazyVoices {
+    /// Kept for the comparison (off, see `Live::start_timed`).
+    #[allow(dead_code)]
+    fn new(models: std::path::PathBuf) -> Self {
+        Self {
+            models,
+            model: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl meeting_core::quick_speakers::VoiceEmbedder for LazyVoices {
+    fn embed(&self, samples: &[f32]) -> anyhow::Result<Vec<f32>> {
+        let model = self.model.get_or_init(|| {
+            let mut config = diarize::DiarizeConfig::new(&self.models);
+            config.allow_download = false;
+            config.num_threads = 1;
+            diarize::SpeakerEmbedder::new(&config)
+                .map_err(|e| log::info!("Live speakers: no voice model ({e:#})"))
+                .ok()
+        });
+        match model {
+            Some(m) => m.embed(samples),
+            None => anyhow::bail!("no voice model"),
+        }
+    }
+}
+
 /// Resamples a writer's samples to 16 kHz (the decoder's resampler) and
 /// pushes them to the session. A resampler error ends this track's feed;
 /// the turns it would have covered are transcribed after the call.
 fn tee(feed: LiveFeed, track: TrackKind) -> Tee {
     let mut resampler: Option<(u32, LiveResampler)> = None;
     let mut broken = false;
+    // The sample meeting's microphone is a stand-in with nothing on it; its
+    // faint noise, through the echo filter, came out as a made-up Spanish
+    // line in every sample's transcript (first-impression, 3.12.2026). It
+    // is transcribed as the silence it stands for.
+    let silent = track == TrackKind::Mic && super::sample::active();
+    let push = move |feed: &LiveFeed, samples: &[f32]| {
+        if silent {
+            feed.push(track, &vec![0.0; samples.len()]);
+        } else {
+            feed.push(track, samples);
+        }
+    };
     Box::new(move |samples: &[f32], rate: u32| {
         if broken {
             return;
         }
         if rate == meeting_core::SAMPLE_RATE {
-            feed.push(track, samples);
+            push(&feed, samples);
             return;
         }
         if resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
@@ -109,7 +190,7 @@ fn tee(feed: LiveFeed, track: TrackKind) -> Tee {
         }
         let (_, r) = resampler.as_mut().expect("set above");
         match r.push(samples) {
-            Ok(out) => feed.push(track, &out),
+            Ok(out) => push(&feed, &out),
             Err(e) => {
                 log::warn!("Live transcript: resampling failed: {e:#}");
                 broken = true;
@@ -125,6 +206,14 @@ fn lower_priority() {
     // SAFETY: changes only the calling thread's own scheduling class.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(target_os = "windows")]
+    // SAFETY: changes only the calling thread's own priority.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 

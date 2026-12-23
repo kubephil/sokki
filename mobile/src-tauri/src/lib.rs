@@ -2,6 +2,9 @@ mod dictation;
 #[cfg(target_os = "android")]
 mod keyboard_voice;
 mod link;
+#[cfg(target_os = "android")]
+mod note_check;
+mod pieces;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -29,6 +32,9 @@ pub fn run() {
             link::link_upload,
             link::link_status,
             link::link_send_journal,
+            link::link_live_start,
+            link::link_live_part,
+            link::link_live_end,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

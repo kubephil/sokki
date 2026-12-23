@@ -27,6 +27,17 @@ const MAX_TIMINGS: usize = 300;
 
 static LOCK: Mutex<()> = Mutex::new(());
 static CRASH_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// The version of the running app, for the panic hook: a crash is often
+/// reported by the next start, which after an update is a newer version.
+static CRASH_VERSION: OnceLock<String> = OnceLock::new();
+/// The commit this binary was built from (`build.rs`), so a crash's place
+/// can be looked up in the right source.
+const BUILD_SHA: &str = match option_env!("SOKKI_BUILD_SHA") {
+    Some(sha) => sha,
+    None => "",
+};
+/// A test app (`scripts/test-dictation.sh`), not a release.
+const TEST_BUILD: bool = option_env!("SOKKI_DEV_BUILD").is_some();
 
 /// Something used, counted per report.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +57,35 @@ pub enum Count {
     SummaryCloud,
     SummaryFailed,
     FileTranscribed,
+    /// Started by itself because people talked (`meeting/auto.rs`).
+    AutoMeetingStarted,
+    /// An auto-started meeting the user stopped before it stopped by itself:
+    /// likely a false start.
+    AutoMeetingStoppedByUser,
+    /// The Auto-Start switch on the card turned off.
+    AutoMeetingTurnedOff,
+    /// One update check (a minute after start, then every hour). With the
+    /// plain count of all checks on sokki.org, the average per reporting Mac
+    /// estimates how many apps run each day (docs/launch-cockpit.md).
+    UpdateCheck,
+    /// The Aufgaben page opened (`commands::tasks`), at most once a day.
+    /// The counts below are actions; people per week come from how many
+    /// installs report any (Robin, 14.12.2026: "how many people use it").
+    TasksOpened,
+    /// A task ticked off there (every tick: actions, not people).
+    TaskTicked,
+    /// "Neu anfangen": older open tasks out of "Offen".
+    TasksCleanSlate,
+    /// One task handed to Claude Code.
+    TaskHandedOffClaude,
+    /// One task handed to Codex.
+    TaskHandedOffCodex,
+    /// The page taken out of the sidebar.
+    TasksTurnedOff,
+    /// "Neue Aufgaben" set to nothing / prepare with Claude Code / Codex.
+    TasksNewNothing,
+    TasksNewClaude,
+    TasksNewCodex,
 }
 
 impl Count {
@@ -64,6 +104,19 @@ impl Count {
             Count::SummaryCloud => "summary_cloud",
             Count::SummaryFailed => "summary_failed",
             Count::FileTranscribed => "file_transcribed",
+            Count::AutoMeetingStarted => "auto_meeting_started",
+            Count::AutoMeetingStoppedByUser => "auto_meeting_stopped_by_user",
+            Count::AutoMeetingTurnedOff => "auto_meeting_turned_off",
+            Count::UpdateCheck => "update_check",
+            Count::TasksOpened => "tasks_opened",
+            Count::TaskTicked => "task_ticked",
+            Count::TasksCleanSlate => "tasks_clean_slate",
+            Count::TaskHandedOffClaude => "task_handed_off_claude",
+            Count::TaskHandedOffCodex => "task_handed_off_codex",
+            Count::TasksTurnedOff => "tasks_turned_off",
+            Count::TasksNewNothing => "tasks_new_nothing",
+            Count::TasksNewClaude => "tasks_new_claude",
+            Count::TasksNewCodex => "tasks_new_codex",
         }
     }
 }
@@ -93,13 +146,13 @@ impl Timing {
 }
 
 /// Setup's screens, in order (`STEP_ORDER` in onboardingStore.ts), then
-/// "finished" when setup is completed.
-pub const SETUP_STEPS: [&str; 9] = [
+/// "finished" when setup is completed. "voice" (Your data) left setup on
+/// 3.12.2026: it is only in Settings now. "calendar" and "ai" aren't counted.
+pub const SETUP_STEPS: [&str; 8] = [
     "welcome",
     "purpose",
     "permissions",
     "model",
-    "voice",
     "demo",
     "try",
     "done",
@@ -140,6 +193,10 @@ struct State {
     /// already counted.
     #[serde(default)]
     native_crash_seen: i64,
+    /// Time of the newest crash already offered to send ("Send this crash
+    /// report?"), so each is asked about once.
+    #[serde(default)]
+    crash_offered: i64,
 }
 
 fn path(app: &AppHandle) -> Option<PathBuf> {
@@ -193,13 +250,41 @@ fn once(s: &mut State, key: &str, event: &str, props: serde_json::Map<String, se
     }
 }
 
+/// When Sokki first started on this Mac (unix seconds); 0 when it was set
+/// up before this was counted.
+pub fn first_start(app: &AppHandle) -> i64 {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load(app).first_start
+}
+
+/// A crash since the last start that hasn't been offered to send yet: its
+/// kind ("panic" or the macOS exception type) and where (panics only).
+/// Collecting also moves it into the events, so a report with "Send error
+/// reports" on carries it anyway.
+pub fn new_crash(app: &AppHandle) -> Option<serde_json::Value> {
+    let version = app.package_info().version.to_string();
+    with_state(app, |s| {
+        collect_crashes(s, &version);
+        let newest = s
+            .events
+            .iter()
+            // Only a recent one: an old crash is no news to the user.
+            .filter(|e| e.event == "crash" && e.at > s.crash_offered && e.at > now() - 2 * 86_400)
+            .max_by_key(|e| e.at)?
+            .clone();
+        s.crash_offered = newest.at;
+        Some(serde_json::json!({ "at": newest.at, "props": newest.props }))
+    })
+}
+
 /// At start: the first start, updates since the last start, the crash hook.
 pub fn init(app: &AppHandle) {
+    let version = app.package_info().version.to_string();
+    let _ = CRASH_VERSION.set(version.clone());
     if let Some(dir) = crate::portable::app_data_dir(app).ok() {
         let _ = CRASH_PATH.set(dir.join(CRASH_FILE));
         install_panic_hook();
     }
-    let version = app.package_info().version.to_string();
     let onboarded = crate::settings::get_settings(app).onboarding_completed;
     with_state(app, |s| {
         if s.version.is_empty() {
@@ -244,7 +329,6 @@ fn test_hooks(app: &AppHandle) {
             "purpose",
             "permissions",
             "model",
-            "voice",
             "try",
             "done",
             "finished",
@@ -302,6 +386,31 @@ pub fn time(app: &AppHandle, what: Timing, took: std::time::Duration) {
     });
 }
 
+// ----- Dictation problems -----
+
+/// A dictation that went wrong (`kind`: "transcription_failed",
+/// "paste_failed", "paste_not_read"), with how busy the computer was at
+/// that moment ([`crate::machine::load`]). Only numbers. Goes out with "Send error
+/// reports" only, like crashes (docs/research/dictation-under-load-2026-12.md).
+pub fn dictation_problem(
+    app: &AppHandle,
+    kind: &str,
+    sample_count: usize,
+    stop_time: std::time::Instant,
+) {
+    let mut props = crate::machine::load();
+    props.insert("kind".into(), kind.into());
+    props.insert(
+        "audio_s".into(),
+        (((sample_count as f64 / 16_000.0) * 10.0).round() / 10.0).into(),
+    );
+    props.insert(
+        "wait_ms".into(),
+        (stop_time.elapsed().as_millis().min(u64::MAX as u128) as u64).into(),
+    );
+    with_state(app, |s| push(s, "dictation_problem", props));
+}
+
 // ----- Crashes -----
 
 /// Where a panic happened, without the home folder or the cargo cache path.
@@ -318,7 +427,7 @@ fn crash_place(file: &str, line: u32) -> String {
             .or_else(|| file.rsplit_once("/crates/").map(|(_, r)| r))
             .unwrap_or(file),
     };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::utils::home_string();
     let file = if home.len() > 1 {
         file.replace(&home, "~")
     } else {
@@ -327,17 +436,28 @@ fn crash_place(file: &str, line: u32) -> String {
     format!("{file}:{line}")
 }
 
+/// One line of the crash file: when, where, and which build it was.
+fn crash_line(place: String, main_thread: bool) -> serde_json::Value {
+    serde_json::json!({
+        "at": now(),
+        "place": place,
+        "thread": main_thread,
+        "version": CRASH_VERSION.get().map(String::as_str).unwrap_or(""),
+        "build": BUILD_SHA,
+        "test_build": TEST_BUILD,
+    })
+}
+
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // No lock and no app handle here: a panic can happen while either
         // is held. One appended line.
         if let (Some(path), Some(loc)) = (CRASH_PATH.get(), info.location()) {
-            let line = serde_json::json!({
-                "at": now(),
-                "place": crash_place(loc.file(), loc.line()),
-                "thread": std::thread::current().name().is_some_and(|n| n == "main"),
-            });
+            let line = crash_line(
+                crash_place(loc.file(), loc.line()),
+                std::thread::current().name().is_some_and(|n| n == "main"),
+            );
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -363,7 +483,18 @@ fn collect_crashes(s: &mut State, version: &str) {
                 props.insert("kind".into(), "panic".into());
                 props.insert("place".into(), v["place"].clone());
                 props.insert("main_thread".into(), v["thread"].clone());
-                props.insert("version".into(), version.into());
+                // The crashed build's version; lines from before 3 Dec 2026
+                // carry none, and then the reporting version stands in.
+                let crashed = v["version"].as_str().filter(|c| !c.is_empty());
+                props.insert("version".into(), crashed.unwrap_or(version).into());
+                if crashed.is_some_and(|c| c != version) {
+                    props.insert("reported_by".into(), version.into());
+                }
+                for key in ["build", "test_build"] {
+                    if !v[key].is_null() {
+                        props.insert(key.into(), v[key].clone());
+                    }
+                }
                 s.events.push(Event {
                     event: "crash".into(),
                     at: v["at"].as_i64().unwrap_or_else(now),
@@ -460,10 +591,10 @@ fn summary(ms: &[u64]) -> serde_json::Value {
 
 /// Settings that are switches or fixed choices. Never text, paths, names,
 /// keys, words or prompts.
-fn settings_snapshot(app: &AppHandle) -> serde_json::Value {
+pub(crate) fn settings_snapshot(app: &AppHandle) -> serde_json::Value {
     let s = crate::settings::get_settings(app);
     let m = &s.meetings;
-    let cloud = crate::meeting::process::CLOUD_PROVIDERS.contains(&m.llm_provider.as_str());
+    let cloud = sokki_engine::llm::leaves_device(&m.llm_provider);
     serde_json::json!({
         "shortcut_activation": s.shortcut_activation,
         "overlay_style": s.overlay_style,
@@ -480,14 +611,20 @@ fn settings_snapshot(app: &AppHandle) -> serde_json::Value {
         "speakers": m.diarization_enabled,
         "summary": m.summary_enabled,
         "summary_where": if cloud { "cloud" } else { "mac" },
-        "chat_notice": m.chat_notice_enabled,
+        "chat_notice": m.chat_notice,
         "phone_link": m.phone_link_enabled,
         "keep_audio_days": m.keep_audio_days,
+        "keep_video_days": m.keep_video_days,
+        "tasks_page": m.tasks_page,
+        "tasks_clean_slate": m.tasks_since > 0,
     })
 }
 
-/// The report's `usage` part, and what it took.
-pub fn report(app: &AppHandle) -> (serde_json::Value, Taken) {
+/// The report's `usage` part, and what it took. With "Share usage"
+/// (`usage_on`): setup, features, settings, counts; with "Send error
+/// reports" (`errors_on`): crashes, dictation problems with the machine's load, and how fast things were ready. What a
+/// choice that is off would carry stays here and isn't taken.
+pub fn report(app: &AppHandle, usage_on: bool, errors_on: bool) -> (serde_json::Value, Taken) {
     let version = app.package_info().version.to_string();
     let (events, counts, timings, first_start) = with_state(app, |s| {
         collect_crashes(s, &version);
@@ -498,20 +635,34 @@ pub fn report(app: &AppHandle) -> (serde_json::Value, Taken) {
             s.first_start,
         )
     });
-    let value = serde_json::json!({
-        "first_start": (first_start > 0).then_some(first_start),
+    let events: Vec<Event> = events
+        .into_iter()
+        .filter(|e| {
+            if e.event == "crash" || e.event == "dictation_problem" {
+                errors_on
+            } else {
+                usage_on
+            }
+        })
+        .collect();
+    let counts = if usage_on { counts } else { BTreeMap::new() };
+    let timings = if errors_on { timings } else { BTreeMap::new() };
+    let mut value = serde_json::json!({
         "events": events,
-        "counts": counts,
         "timings": timings
             .iter()
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.clone(), summary(v)))
             .collect::<BTreeMap<_, _>>(),
-        "settings": settings_snapshot(app),
-        "permissions": {
-            "accessibility": crate::accessibility::trusted(),
-        },
     });
+    if usage_on {
+        value["first_start"] = serde_json::json!((first_start > 0).then_some(first_start));
+        value["counts"] = serde_json::json!(counts);
+        value["settings"] = settings_snapshot(app);
+        value["permissions"] = serde_json::json!({
+            "accessibility": crate::accessibility::trusted(),
+        });
+    }
     let taken = Taken {
         events,
         counts,
@@ -587,5 +738,36 @@ mod tests {
             Default::default(),
         );
         assert_eq!(s.events.len(), 1);
+    }
+
+    /// A crash is reported by the next start, often a newer version after an
+    /// update. Until 3 Dec 2026 the report carried that newer version, so a
+    /// place like `src/settings.rs:1720` matched no line in its tagged source.
+    #[test]
+    fn crashes_carry_the_crashed_build_not_the_reporting_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CRASH_FILE);
+        CRASH_PATH.set(path.clone()).unwrap();
+        let _ = CRASH_VERSION.set("0.2.107".into());
+        let new = crash_line("src/settings.rs:1720".into(), false);
+        let old = r#"{"at":5,"place":"src/settings.rs:1548","thread":false}"#;
+        std::fs::write(&path, format!("{new}\n{old}\n")).unwrap();
+
+        let mut s = State::default();
+        collect_crashes(&mut s, "0.2.111");
+        let panics: Vec<_> = s
+            .events
+            .iter()
+            .filter(|e| e.props["kind"] == "panic")
+            .collect();
+        assert_eq!(panics.len(), 2);
+        assert_eq!(panics[0].props["version"], "0.2.107");
+        assert_eq!(panics[0].props["reported_by"], "0.2.111");
+        assert_eq!(panics[0].props["build"], BUILD_SHA);
+        assert_eq!(panics[0].props["test_build"], TEST_BUILD);
+        // An old line without a version keeps the reporting one.
+        assert_eq!(panics[1].props["version"], "0.2.111");
+        assert!(!panics[1].props.contains_key("reported_by"));
+        assert!(!path.exists(), "the crash file is emptied");
     }
 }

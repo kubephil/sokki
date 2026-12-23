@@ -54,6 +54,12 @@ pub struct PipelineConfig {
     /// one speaker (see [`Hooks::pieces`]). Off: such pieces are
     /// transcribed again turn by turn.
     pub pieces_any_speaker: bool,
+    /// Speakers of one track whose voices have at least this cosine
+    /// similarity are one person and get joined
+    /// ([`crate::stitch::merge_same_voice`]); `None` turns it off. 0.75:
+    /// split voices scored 0.76-0.98, different people at most 0.59
+    /// (38 meetings, `docs/research/speaker-count-2026-11.md`).
+    pub same_voice: Option<f32>,
 }
 
 impl Default for PipelineConfig {
@@ -69,12 +75,20 @@ impl Default for PipelineConfig {
             echo: Some(crate::echo::EchoConfig::default()),
             ghost_max_share: 0.04,
             ghost_max_s: 8.0,
-            // Off: on mixed German/English calls a window holding both
-            // languages comes out in one of them (WER 3.8% -> 31.2% on
-            // `de_en_mixed`), though phone audio improves (17.6% -> 15.3%).
-            window_s: None,
+            // On since 10.12.2026: a short turn on its own often comes out in
+            // the wrong language. On a two-person German meeting (one laptop
+            // mic, Parakeet Ultra) English-only words fell from 8.9% to 4.7%
+            // of all words; on a German/English call with a hand reference
+            // WER went 8.9% -> 8.1%, and `de_en_mixed`, which broke with
+            // Parakeet v3 (3.8% -> 31.2%), now goes 3.8% -> 2.5%
+            // (docs/research/transcription-quality-2026-12.md).
+            window_s: Some(25.0),
             window_max_gap_s: 2.0,
-            pieces_any_speaker: false,
+            // On with `window_s`, for the same reason: the live pieces are
+            // such windows already, so the note needs no second run (0.15 s
+            // after the stop instead of 14 s on that meeting).
+            pieces_any_speaker: true,
+            same_voice: Some(0.75),
         }
     }
 }
@@ -152,6 +166,9 @@ pub struct PipelineResult {
     pub dedup: DedupReport,
     /// Mic turns dropped before transcription as acoustic echo of the system track.
     pub echo_turns_dropped: usize,
+    /// Speakers joined because their voices were the same (see
+    /// [`PipelineConfig::same_voice`]), all tracks.
+    pub voices_merged: usize,
     /// Seconds spent finding speakers (all tracks, with the acoustic echo
     /// check of mic turns), for the log.
     pub speakers_s: f64,
@@ -200,6 +217,8 @@ fn transcribe_jobs(
 ) -> Vec<String> {
     let total = jobs.len();
     let mut texts = vec![String::new(); total];
+    // Texts cut out of a piece or window, not transcribed on their own.
+    let mut cut_out = vec![false; total];
     let mut done = 0usize;
     let mut fail = |details: &mut Vec<String>, kind: TrackKind, at: f64, e: &anyhow::Error| {
         *failures += 1;
@@ -218,7 +237,15 @@ fn transcribe_jobs(
         let pad_b = if job.pad_after { cfg.pad_s } else { 0.0 };
         let slice = slice_samples(&track.samples, job.start_s - pad_a, job.end_s + pad_b);
         match transcriber.transcribe(slice) {
-            Ok(t) => texts[i] = t,
+            Ok(t) => {
+                log::trace!(
+                    "Turn {:.2}-{:.2} s transcribed: {} words",
+                    job.start_s,
+                    job.end_s,
+                    t.split_whitespace().count()
+                );
+                texts[i] = t
+            }
             Err(e) => fail(details, track.kind, job.start_s, &e),
         }
     };
@@ -232,12 +259,15 @@ fn transcribe_jobs(
     let mut i = 0;
     while i < total {
         if let Some(words) = &from_pieces[i] {
+            log::trace!(
+                "Turn {:.2}-{:.2} s from the live transcript: {} words",
+                jobs[i].start_s,
+                jobs[i].end_s,
+                words.split_whitespace().count()
+            );
             if !words.is_empty() {
-                // A turn often starts mid-sentence of its piece; as its own
-                // line it starts with a capital, as the transcriber would
-                // have written it (seen: 70 of 216 lines in lower case on a
-                // real call, against 33 of 229 transcribed turn by turn).
-                texts[i] = crate::dedup::capitalize_first(&transcriber.polish(words));
+                texts[i] = transcriber.polish(words);
+                cut_out[i] = true;
             }
             i += 1;
             done += 1;
@@ -282,6 +312,7 @@ fn transcribe_jobs(
                 for (k, p) in parts.into_iter().enumerate() {
                     if !p.is_empty() {
                         texts[i + k] = transcriber.polish(&p.join(" "));
+                        cut_out[i + k] = true;
                     }
                 }
             }
@@ -305,7 +336,36 @@ fn transcribe_jobs(
         progress(done);
         i = j;
     }
+    capitalize_line_starts(jobs, &mut texts, &cut_out);
     texts
+}
+
+/// A turn taken from the middle of a piece or window starts in lower case.
+/// When it opens a line of its own (the speaker changes) or a sentence,
+/// it gets a capital, as the transcriber would have written it (seen: 70 of
+/// 216 lines in lower case on a real call). When the same speaker goes on
+/// mid-sentence it stays as it is: the note joins the two into one line, and
+/// a capital there read "was du gemacht Hast" (10.12.2026).
+fn capitalize_line_starts(jobs: &[Job], texts: &mut [String], cut_out: &[bool]) {
+    let mut last: Vec<Option<usize>> =
+        vec![None; jobs.iter().map(|j| j.track_index + 1).max().unwrap_or(0)];
+    for i in 0..jobs.len() {
+        if texts[i].trim().is_empty() {
+            continue;
+        }
+        let ti = jobs[i].track_index;
+        let opens = match last[ti] {
+            None => true,
+            Some(p) => {
+                jobs[p].cluster != jobs[i].cluster
+                    || texts[p].trim_end().ends_with(['.', '!', '?', '…'])
+            }
+        };
+        if opens && cut_out[i] {
+            texts[i] = crate::dedup::capitalize_first(&texts[i]);
+        }
+        last[ti] = Some(i);
+    }
 }
 
 /// The raw words of each job that pieces transcribed during the recording
@@ -391,8 +451,17 @@ fn texts_from_pieces(
                     .copied()
                     .filter(|&j| shared(j) > 0.0 || touches(w, &jobs[j], cfg.pad_s))
                     .max_by(|&a, &b| shared(a).total_cmp(&shared(b)));
-                if let Some(j) = best.filter(|&j| usable[j]) {
-                    words[j].push(text);
+                match best {
+                    Some(j) if usable[j] => words[j].push(text),
+                    // Where a word of the live transcript goes missing from
+                    // the note (seen: "add", 2 of 7 sample runs, 4.12.2026).
+                    // Its turn is transcribed again from the audio.
+                    Some(_) => {}
+                    None => log::debug!(
+                        "A live word at {:.2}-{:.2} s is in no turn: dropped",
+                        w.start_s,
+                        w.end_s
+                    ),
                 }
             }
         }
@@ -456,6 +525,7 @@ pub fn run_with(
     let mut embeddings: HashMap<(usize, String), Vec<f32>> = HashMap::new();
     let mut jobs: Vec<Job> = Vec::new();
     let mut echo_dropped = 0usize;
+    let mut voices_merged = 0usize;
     let started = std::time::Instant::now();
 
     for (ti, track) in tracks.iter().enumerate() {
@@ -468,7 +538,17 @@ pub fn run_with(
             .and_then(|all| all.iter().find(|(k, _)| *k == track.kind))
             .map(|(_, t)| Ok(t.clone()));
         let turns = match found.unwrap_or_else(|| diarizer.diarize(&track.samples)) {
-            Ok(t) => sanitize_turns(t, dur),
+            Ok(t) => {
+                let t = sanitize_turns(t, dur);
+                match cfg.same_voice {
+                    Some(min) => {
+                        let (t, n) = crate::stitch::merge_same_voice(t, min);
+                        voices_merged += n;
+                        t
+                    }
+                    None => t,
+                }
+            }
             Err(e) => {
                 details.push(format!(
                     "Diarization failed for the {} track ({e:#}); treating the whole track as one speaker.",
@@ -572,7 +652,27 @@ pub fn run_with(
         }
         *speech.entry(s.speaker.clone()).or_default() += (s.end_s - s.start_s).max(0.0);
     }
-    let user_key = pick_user(&order, &speech, &key_to_cluster, tracks);
+    // Known voices first: the one recognised as the user is the user.
+    let mut hook_names: HashMap<String, String> = HashMap::new();
+    for key in &order {
+        let (ti, cluster) = &key_to_cluster[key];
+        let emb = embeddings.get(&(*ti, cluster.clone()));
+        if let Some(n) = hooks
+            .namer
+            .and_then(|n| n.name(tracks[*ti].kind, cluster, emb.map(Vec::as_slice)))
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty() && !is_generic_label(n))
+        {
+            hook_names.insert(key.clone(), n);
+        }
+    }
+    let recognised_user = order.iter().find(|k| {
+        tracks[key_to_cluster[*k].0].kind == TrackKind::Mic
+            && hook_names.get(*k) == Some(&cfg.user_name)
+    });
+    let user_key = recognised_user
+        .cloned()
+        .or_else(|| pick_user(&order, &speech, &key_to_cluster, tracks));
 
     let mut names: HashMap<String, String> = HashMap::new();
     let mut speakers = Vec::new();
@@ -582,11 +682,7 @@ pub fn run_with(
         let (ti, cluster) = key_to_cluster[key].clone();
         let kind = tracks[ti].kind;
         let emb = embeddings.get(&(ti, cluster.clone())).cloned();
-        let hook_name = hooks
-            .namer
-            .and_then(|n| n.name(kind, &cluster, emb.as_deref()))
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty() && !is_generic_label(n));
+        let hook_name = hook_names.get(key).cloned();
         let is_user = user_key.as_deref() == Some(key.as_str());
         let named_by_hook = hook_name.is_some();
         let name = match hook_name {
@@ -625,6 +721,7 @@ pub fn run_with(
         details,
         dedup: dedup_report,
         echo_turns_dropped: echo_dropped,
+        voices_merged,
         speakers_s,
         transcribe_s,
     })
@@ -645,9 +742,23 @@ fn plan_jobs(
     let mut skipped = true; // a new track starts a new window
     for turn in merge_turns(turns, cfg) {
         if turn.end_s - turn.start_s < cfg.min_turn_s {
+            log::trace!(
+                "Turn {:.2}-{:.2} s ({}) too short: skipped",
+                turn.start_s,
+                turn.end_s,
+                turn.speaker
+            );
             continue;
         }
-        if let (TrackKind::Mic, Some(system), Some(ecfg)) = (track.kind, system, cfg.echo.as_ref()) {
+        log::trace!(
+            "Turn {:.2}-{:.2} s ({}) on {:?}",
+            turn.start_s,
+            turn.end_s,
+            turn.speaker,
+            track.kind
+        );
+        if let (TrackKind::Mic, Some(system), Some(ecfg)) = (track.kind, system, cfg.echo.as_ref())
+        {
             let share = crate::echo::echo_share(
                 &track.samples,
                 &system.samples,
@@ -1130,6 +1241,61 @@ mod tests {
         assert!(r.warnings.is_empty());
         let user = r.speakers.iter().find(|s| s.is_user).unwrap();
         assert_eq!((user.track, user.cluster.as_str()), (TrackKind::Mic, "S1"));
+    }
+
+    #[test]
+    fn the_voice_recognised_as_the_user_is_the_user() {
+        // In a room: a guest talks more than the user on the mic, and a
+        // video plays on the system track. The user's voice is known.
+        let tracks = vec![
+            timed_track(TrackKind::Mic, 60.0),
+            timed_track(TrackKind::System, 60.0),
+        ];
+        let emb = |x: f32| Some(vec![x, 1.0 - x]);
+        let d = FakeDiarizer::new(vec![
+            Ok(vec![
+                SpeakerTurn {
+                    embedding: emb(1.0),
+                    ..turn(1.0, 4.0, "S1")
+                },
+                SpeakerTurn {
+                    embedding: emb(0.0),
+                    ..turn(5.0, 15.0, "S2")
+                },
+            ]),
+            Ok(vec![turn(20.0, 25.0, "S1")]),
+        ]);
+        let t = FakeTranscriber::new(vec![
+            (1.0, 4.5, "Kurz von mir."),
+            (5.0, 15.5, "Und ich rede lange."),
+            (19.0, 26.0, "Werbung."),
+        ]);
+        let namer = |track: TrackKind, _: &str, e: Option<&[f32]>| -> Option<String> {
+            (track == TrackKind::Mic && e?[0] > 0.5).then(|| "Robin".to_string())
+        };
+        let cfg = PipelineConfig {
+            user_name: "Robin".into(),
+            ..no_dedup()
+        };
+        let r = run_with(
+            &tracks,
+            &d,
+            &t,
+            &cfg,
+            Hooks {
+                namer: Some(&namer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Before: the guest (most mic speech) was the user, named "Robin"
+        // too.
+        assert_eq!(
+            r.transcript.speakers(),
+            vec!["Robin", "Speaker 2", "Speaker 3"]
+        );
+        let user = r.speakers.iter().find(|s| s.is_user).unwrap();
+        assert_eq!(user.cluster, "S1");
     }
 
     #[test]
@@ -1674,7 +1840,8 @@ mod tests {
     #[test]
     fn turns_of_one_speaker_pieces_take_their_words_from_them() {
         let (r, calls) = run_with_pieces(&call_pieces(), false);
-        assert_eq!(texts(&r), vec!["Eins zwei", "Drei", "fünf", "sechs"]);
+        // "drei" goes on S1's sentence: the note joins it to "Eins zwei".
+        assert_eq!(texts(&r), vec!["Eins zwei", "drei", "Fünf", "Sechs"]);
         assert_eq!((r.jobs, r.jobs_from_pieces), (4, 2));
         // Only the turns under the piece with two speakers were transcribed.
         assert_eq!(calls.len(), 2, "{calls:?}");
@@ -1687,10 +1854,53 @@ mod tests {
         let (r, calls) = run_with_pieces(&call_pieces(), true);
         assert_eq!(
             texts(&r),
-            vec!["Eins zwei", "Drei", "Falsch", "Auch falsch falsch"]
+            vec!["Eins zwei", "drei", "Falsch", "Auch falsch falsch"]
         );
         assert_eq!(r.jobs_from_pieces, 4);
         assert!(calls.is_empty());
+    }
+
+    /// A two-person meeting on one microphone: nearly every live piece holds
+    /// both voices. By default the note takes their words from the pieces
+    /// (no second run after the stop), and what is left is transcribed in
+    /// windows across turns, not one short turn at a time
+    /// (docs/research/transcription-quality-2026-12.md, 10.12.2026).
+    #[test]
+    fn by_default_pieces_of_two_speakers_are_used_and_the_rest_goes_in_windows() {
+        let cfg = PipelineConfig::default();
+        assert!(cfg.pieces_any_speaker);
+        assert_eq!(cfg.window_s, Some(25.0));
+
+        let tracks = vec![timed_track(TrackKind::Mic, 30.0)];
+        let d = FakeDiarizer::new(vec![Ok(vec![
+            turn(1.0, 5.0, "S1"),
+            turn(6.0, 9.0, "S2"),
+            turn(10.0, 12.0, "S1"),
+            turn(13.0, 15.0, "S2"),
+        ])]);
+        let t = WordTranscriber::new(vec![(11.0, "fünf"), (14.0, "sechs")]);
+        let cfg = PipelineConfig {
+            echo: None,
+            ..Default::default()
+        };
+        // The call transcribed the first 9.5 s; the rest is the tail.
+        let pieces = [piece(0.0, 9.5, &[(2.0, "eins"), (7.0, "zwei")])];
+        let r = run_with(
+            &tracks,
+            &d,
+            &t,
+            &cfg,
+            Hooks {
+                pieces: Some(&pieces),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(texts(&r), vec!["Eins", "Zwei", "Fünf", "Sechs"]);
+        assert_eq!(r.jobs_from_pieces, 2);
+        // The two turns after the pieces went to the model together.
+        let calls = t.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
     }
 
     #[test]
@@ -1698,7 +1908,7 @@ mod tests {
         // Only the first 5.5 s were transcribed during the call (a piece
         // failed, or the rest is the tail).
         let (r, calls) = run_with_pieces(&[piece(0.0, 5.5, &[(2.0, "eins")])], false);
-        assert_eq!(texts(&r), vec!["Eins", "fünf", "sechs"]);
+        assert_eq!(texts(&r), vec!["Eins", "Fünf", "Sechs"]);
         assert_eq!(r.jobs_from_pieces, 1);
         assert_eq!(calls.len(), 3);
     }

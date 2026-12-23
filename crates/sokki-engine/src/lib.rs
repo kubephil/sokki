@@ -11,7 +11,11 @@
 //!   downloading a model.
 //! - [`cleanup`]: cleaning up a dictation with a local model while it is
 //!   spoken.
+//! - [`hooks`]: the person's own commands, run on events (HOOKS.md).
+//! - [`profile`], [`vocab`]: the coach's weekly profile of the person and
+//!   their vocabulary, counted without a model.
 //! - [`supporter`]: supporter codes (who may switch off the Sokki line).
+//! - [`feedback`]: a problem or wish sent to Sokki, with what Sokki found.
 //! - [`tracks`], [`speakers`]: small shared pieces (track alignment, the
 //!   speakers file).
 //!
@@ -20,15 +24,28 @@
 #[cfg(feature = "asr")]
 pub mod asr;
 pub mod cleanup;
+pub mod cli_install;
+pub mod coach;
+pub mod download_link;
+pub mod embed;
+pub mod feedback;
+pub mod hooks;
 pub mod lifecycle;
 pub mod live;
 pub mod llm;
 pub mod process;
+pub mod profile;
 pub mod speakers;
 pub mod supporter;
+pub mod talk;
 pub mod tracks;
+pub mod vocab;
+pub mod voices;
+pub mod window_context;
+pub mod workflows;
 
 pub use process::{
-    provisional_title, run, summarize_note, Deps, Input, NoSpeech, Output, Settings, Stage,
-    Summarized, SummaryMissing, SUMMARY_FAILED, SUMMARY_WAITING,
+    provisional_title, rewrite_summary, run, summarize_note, Deps, Input, NoSpeech, Output,
+    OwnNotes, Settings, Stage, Summarized, SummaryMissing, MIN_WORDS, SUMMARY_FAILED,
+    SUMMARY_WAITING,
 };

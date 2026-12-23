@@ -11,6 +11,7 @@
 //! summary is written and quits right after, which frees its memory.
 
 use anyhow::{bail, Context, Result};
+use meeting_core::cli_llm::CliKind;
 use meeting_core::summary::{Backend, LlmConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,6 +34,15 @@ pub struct LlmSettings {
     /// API keys per cloud provider.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub keys: HashMap<String, String>,
+    /// Model for a CLI provider ("opus", "sonnet", a Codex model name);
+    /// empty means [`default_cli_model`].
+    pub cli_model: String,
+    /// The CLI binary, when it isn't where [`find_cli`] looks. Empty: found.
+    pub cli_path: String,
+    /// More Claude Code logins: config folders (`CLAUDE_CONFIG_DIR`) of
+    /// other subscriptions, besides those Sokki finds ([`claude_dirs`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_config_dirs: Vec<String>,
 }
 
 impl Default for LlmSettings {
@@ -43,13 +53,20 @@ impl Default for LlmSettings {
             base_url: "http://localhost:11434".into(),
             model: "qwen3.5:9b".into(),
             keys: HashMap::new(),
+            cli_model: String::new(),
+            cli_path: String::new(),
+            claude_config_dirs: Vec::new(),
         }
     }
 }
 
-/// The built-in model where llama.cpp is shipped (Macs with Apple
-/// silicon); Ollama elsewhere.
-pub const DEFAULT_PROVIDER: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+/// The built-in model on Macs and Windows; Ollama elsewhere. Intel Macs ship no
+/// llama-server (Gemma is too slow on their CPUs, and Metal on their AMD
+/// GPUs is broken in llama.cpp; docs/research/intel-mac-2026-12.md), so
+/// there summaries start off and run only through a coding CLI the person
+/// picks (Robin, 4.12.2026: "nur über die Claude Code subs oder Codex");
+/// "builtin" is just the value that sends nothing anywhere until then.
+pub const DEFAULT_PROVIDER: &str = if cfg!(any(target_os = "macos", windows)) {
     BUILTIN
 } else {
     "local"
@@ -112,49 +129,89 @@ impl BuiltinModel {
     }
 }
 
-/// Qwen 3.5 9B, Q4_K_M: the same model as Ollama's `qwen3.5:9b` (there
-/// NVFP4, also about 4.5 bits per weight). Apache-2.0.
-pub const BUILTIN_MODEL: BuiltinModel = BuiltinModel {
-    id: "qwen3.5-9b-q4_k_m",
-    file: "Qwen3.5-9B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf",
-    sha256: "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
-    size: 5_680_522_464,
-    // Qwen's values, the same Ollama ships with qwen3.5:9b (Robin,
-    // 2026-11-20: "Nimm Qwens Werte").
-    sampling: &[
-        "--temp", "1.0", "--top-k", "20", "--top-p", "0.95", "--min-p", "0",
-        "--presence-penalty", "1.5", "--repeat-penalty", "1.0",
-    ],
-    // The same as Ollama's (`num_ctx`).
-    context: 16_384,
-    draft: None,
-};
-
-/// Gemma 4 E4B, Q4_K_M, with its MTP draft model: cleans up dictations
-/// (`crate::cleanup`). Apache-2.0. Chosen on 24.11.2026 from blind ratings
-/// against 15 of Robin's own ideal corrections (3.0 of 5, the fewest meaning
-/// errors of the models that really clean up; Qwen 3.5 4B/9B scored lower).
-/// On an M1 Pro it writes 53 tokens/s with the draft model (82 % of drafted
-/// tokens accepted; 33 tokens/s without) and holds 4.5–5 GB.
-pub const CLEANUP_MODEL: BuiltinModel = BuiltinModel {
-    id: "gemma-4-e4b-it-q4_k_m",
+/// Gemma 4 E4B (Google, Apache-2.0), Q4_K_M as quantized by Unsloth, pinned
+/// to one revision.
+const GEMMA_WEIGHTS: ModelFile = ModelFile {
     file: "gemma-4-E4B-it-Q4_K_M.gguf",
     url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
     sha256: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
     size: 4_977_171_584,
-    // Gemma 4's model card: temperature 1.0, top-p 0.95, top-k 64.
+};
+
+/// Gemma 4 E4B's MTP draft model, from the same repository.
+const GEMMA_DRAFT: ModelFile = ModelFile {
+    file: "mtp-gemma-4-E4B-it.gguf",
+    url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/mtp-gemma-4-E4B-it.gguf",
+    sha256: "b6a723115efa510d3b3215db1e26790dae84cd08c2134a764f3d194f1f0c3376",
+    size: 98_653_248,
+};
+
+/// The built-in model for meeting summaries and titles: Gemma 4 E4B, the
+/// same files as [`CLEANUP_MODEL`] (one download for both). It replaced
+/// Qwen 3.5 9B on 25.11.2026 (Robin: "Yes, replace it"). In two fully blind
+/// ratings of 8 summaries per model on 4 real meetings, through this summary
+/// code and llama-server, it scored 3.25 of 5 for both raters against 2.38
+/// and 2.25, with about half the wrong facts (7/12 vs 12/24) and mix-ups
+/// (3/3 vs 9/6), better in every meeting; 22 s instead of 42 s per summary.
+/// 5.6 GB resident with the draft model at 16k context (sample meeting,
+/// 25.11.), against 6.2–6.4 GB; 5.2–5.8 GB at 32k on 45–65-minute calls.
+pub const BUILTIN_MODEL: BuiltinModel = BuiltinModel {
+    id: "gemma-4-e4b-it-q4_k_m",
+    file: GEMMA_WEIGHTS.file,
+    url: GEMMA_WEIGHTS.url,
+    sha256: GEMMA_WEIGHTS.sha256,
+    size: GEMMA_WEIGHTS.size,
+    // Gemma 4's model card: temperature 1.0, top-p 0.95, top-k 64. The card
+    // names no min-p, and llama-server's own default is 0.05, so 0 as in the
+    // summary test; no presence or repeat penalty.
+    sampling: &[
+        "--temp",
+        "1.0",
+        "--top-p",
+        "0.95",
+        "--top-k",
+        "64",
+        "--min-p",
+        "0",
+        "--repeat-penalty",
+        "1.0",
+    ],
+    // A meeting up to about this size goes in one request, a longer one
+    // (about 100 minutes and more) in parts. 32k instead of 16k since
+    // 10.12.2026: 45–65-minute calls in one request instead of 4–6 parts
+    // are 30–40 % faster with notes as good (blind judges, 3 calls × 3),
+    // for ~0.2 GB more at peak (5.8 GB); Gemma 4 shares its key/value cache
+    // across layers (`docs/research/summary-quality-2026-12.md`).
+    context: 32_768,
+    // Writes faster (53 instead of 33 tokens/s in the dictation tests);
+    // llama.cpp checks each drafted token against the model's own sample.
+    draft: Some(GEMMA_DRAFT),
+};
+
+/// Gemma 4 E4B with its MTP draft model, set up to clean up dictations
+/// (`crate::cleanup`). Chosen on 24.11.2026 from blind ratings against 15
+/// of Robin's own ideal corrections (3.0 of 5, the fewest meaning errors of
+/// the models that really clean up; Qwen 3.5 4B/9B scored lower). On an M1
+/// Pro it writes 53 tokens/s with the draft model (82 % of drafted tokens
+/// accepted; 33 tokens/s without) and holds 4.5–5 GB.
+pub const CLEANUP_MODEL: BuiltinModel = BuiltinModel {
+    id: "gemma-4-e4b-it-q4_k_m",
+    file: GEMMA_WEIGHTS.file,
+    url: GEMMA_WEIGHTS.url,
+    sha256: GEMMA_WEIGHTS.sha256,
+    size: GEMMA_WEIGHTS.size,
+    // Gemma 4's model card, with llama-server's other defaults, as in the
+    // dictation tests.
     sampling: &["--temp", "1.0", "--top-p", "0.95", "--top-k", "64"],
     // A dictation step is the prompt (~650 tokens), up to 800 characters
     // of context and about 60 words in and out: 8192 is plenty.
     context: 8_192,
-    draft: Some(ModelFile {
-        file: "mtp-gemma-4-E4B-it.gguf",
-        url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/mtp-gemma-4-E4B-it.gguf",
-        sha256: "b6a723115efa510d3b3215db1e26790dae84cd08c2134a764f3d194f1f0c3376",
-        size: 98_653_248,
-    }),
+    draft: Some(GEMMA_DRAFT),
 };
+
+/// Files of the built-in model Gemma replaced (Qwen 3.5 9B, 5.7 GB). They
+/// are deleted once Gemma is downloaded ([`remove_replaced_models`]).
+const REPLACED_FILES: &[&str] = &["Qwen3.5-9B-Q4_K_M.gguf", "Qwen3.5-9B-Q4_K_M.gguf.part"];
 
 /// Where the built-in engine and its model live; set once by the host.
 #[derive(Debug, Clone, Default)]
@@ -174,7 +231,7 @@ pub fn set_builtin_paths(paths: BuiltinPaths) {
     let _ = BUILTIN_PATHS.set(paths);
 }
 
-fn builtin_server() -> Option<PathBuf> {
+pub(crate) fn builtin_server() -> Option<PathBuf> {
     std::env::var_os("SOKKI_LLAMA_SERVER")
         .map(PathBuf::from)
         .or_else(|| BUILTIN_PATHS.get().and_then(|p| p.server.clone()))
@@ -186,7 +243,7 @@ pub fn builtin_model_path() -> Option<PathBuf> {
 }
 
 /// Where a model file belongs, whether or not it is there yet.
-fn file_path(file: &str) -> Option<PathBuf> {
+pub(crate) fn file_path(file: &str) -> Option<PathBuf> {
     BUILTIN_PATHS
         .get()
         .and_then(|p| p.models_dir.as_ref())
@@ -206,9 +263,48 @@ pub fn model_present(m: &BuiltinModel) -> bool {
     })
 }
 
+/// Deletes the files of the built-in model Gemma replaced (Qwen 3.5 9B,
+/// 5.7 GB), but only once Gemma is downloaded, so summaries always have a
+/// model. Returns the bytes freed.
+pub fn remove_replaced_models() -> u64 {
+    if !model_present(&BUILTIN_MODEL) {
+        return 0;
+    }
+    let mut freed = 0;
+    for name in REPLACED_FILES {
+        let Some(path) = file_path(name) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                log::info!(
+                    "Deleted the replaced language model {} ({} MB)",
+                    path.display(),
+                    meta.len() / 1_000_000
+                );
+                freed += meta.len();
+            }
+            Err(e) => log::warn!("Could not delete {}: {e}", path.display()),
+        }
+    }
+    freed
+}
+
+/// Whether the model Gemma replaced is on disk and Gemma is not: the person
+/// chose the built-in model before, so Gemma is downloaded for them.
+pub fn replaced_model_waiting() -> bool {
+    !model_present(&BUILTIN_MODEL) && file_path(REPLACED_FILES[0]).is_some_and(|p| p.exists())
+}
+
 /// Whether this build ships llama-server, which runs the built-in models.
+/// Never on Intel Macs, even if a stray arm64 server sits in the bundle:
+/// they run only the person's CLI (docs/research/intel-mac-2026-12.md).
 pub fn builtin_server_available() -> bool {
-    builtin_server().is_some_and(|p| p.exists())
+    !cfg!(all(target_os = "macos", target_arch = "x86_64"))
+        && builtin_server().is_some_and(|p| p.exists())
 }
 
 /// Downloads all of a model's files, resuming partial downloads; progress
@@ -242,15 +338,669 @@ pub fn download_model(m: &BuiltinModel, mut progress: impl FnMut(PullProgress)) 
 /// Starts llama-server with `m` for one job; dropping the server stops it.
 /// `background`: macOS's background band (see [`open_with`]).
 pub fn start_server(m: &BuiltinModel, background: bool) -> Result<Server> {
+    let band = if background {
+        Band::Background
+    } else {
+        Band::Normal
+    };
+    start_server_in(m, band)
+}
+
+/// How llama-server runs next to other work (macOS; on Windows the
+/// background band runs below normal priority, the rest as normal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Band {
+    Normal,
+    /// macOS's background band: efficiency cores, low GPU priority,
+    /// throttled disk reads. It cannot be lifted later from outside (on
+    /// 26.11.2026 neither `taskpolicy -B -p` nor `setpriority` sped up a
+    /// process started this way), so only for work that stays in it.
+    Background,
+    /// Normal priority with throttled disk reads: loading the model during a
+    /// meeting reads its 5 GB behind the recording's own disk access, and
+    /// the summary afterwards runs at full speed.
+    ThrottledReads,
+}
+
+fn start_server_in(m: &BuiltinModel, band: Band) -> Result<Server> {
     let bin = builtin_server().context("This build of Sokki has no built-in language model")?;
     if !model_present(m) {
         bail!("The language model is not downloaded");
     }
-    Server::start(&bin, m, background)
+    Server::start(&bin, m, band)
+}
+
+/// The built-in model loaded ahead of a summary, while a meeting records
+/// ([`preload`]): the next job that opens the built-in model takes it
+/// instead of loading the model again.
+static PRELOADED: std::sync::Mutex<Option<Server>> = std::sync::Mutex::new(None);
+
+fn preloaded_slot() -> std::sync::MutexGuard<'static, Option<Server>> {
+    PRELOADED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Loads the built-in summary model now and keeps it running for the next
+/// summary, with throttled disk reads ([`Band::ThrottledReads`]). Returns
+/// the server's pid; does nothing when one is loaded already.
+pub fn preload() -> Result<u32> {
+    {
+        let mut slot = preloaded_slot();
+        if let Some(s) = slot.as_mut() {
+            if s.running() {
+                return Ok(s.pid());
+            }
+        }
+    }
+    let server = start_server_in(&BUILTIN_MODEL, Band::ThrottledReads)?;
+    let pid = server.pid();
+    // Two preloads at once: the second one's server is dropped.
+    let mut slot = preloaded_slot();
+    if slot.as_mut().is_some_and(|s| s.running()) {
+        return Ok(pid);
+    }
+    *slot = Some(server);
+    Ok(pid)
+}
+
+/// Whether a preloaded model is waiting.
+pub fn preloaded() -> bool {
+    preloaded_slot().as_mut().is_some_and(|s| s.running())
+}
+
+/// Stops a preloaded model that no summary took, freeing its memory.
+/// Returns whether one was there. The server quits on its own thread.
+pub fn drop_preloaded() -> bool {
+    let Some(server) = preloaded_slot().take() else {
+        return false;
+    };
+    let _ = std::thread::Builder::new()
+        .name("llm-preload-stop".into())
+        .spawn(move || drop(server));
+    true
+}
+
+/// Takes the preloaded model, if it still runs.
+fn take_preloaded() -> Option<Server> {
+    let mut server = preloaded_slot().take()?;
+    server.running().then_some(server)
 }
 
 /// Provider ids that can summarise in the cloud, as in Sokki's provider list.
 pub const CLOUD_PROVIDERS: [&str; 3] = ["anthropic", "openai", "openrouter"];
+
+/// Provider ids of the coding CLIs Sokki can use as its language model: the
+/// person's own `claude`, `codex` or `copilot`, signed in to their
+/// subscription (`meeting_core::cli_llm`). The transcript goes to
+/// Anthropic, OpenAI or GitHub. `opencode_cli` (the person's `opencode`,
+/// with whatever provider they signed in to there) and `agy_cli` (Google's
+/// Antigravity `agy`, under the person's Google account) show in the
+/// settings once they are installed.
+pub const CLI_PROVIDERS: [&str; 5] = [
+    "claude_cli",
+    "codex_cli",
+    "opencode_cli",
+    "agy_cli",
+    "copilot_cli",
+];
+
+/// The CLI behind a provider id, if it is one.
+pub fn cli_kind(provider: &str) -> Option<CliKind> {
+    match provider.trim() {
+        "claude_cli" => Some(CliKind::Claude),
+        "codex_cli" => Some(CliKind::Codex),
+        "opencode_cli" => Some(CliKind::OpenCode),
+        "agy_cli" => Some(CliKind::Antigravity),
+        "copilot_cli" => Some(CliKind::Copilot),
+        _ => None,
+    }
+}
+
+/// The provider id of a CLI.
+pub fn cli_provider(kind: CliKind) -> &'static str {
+    match kind {
+        CliKind::Claude => "claude_cli",
+        CliKind::Codex => "codex_cli",
+        CliKind::OpenCode => "opencode_cli",
+        CliKind::Antigravity => "agy_cli",
+        CliKind::Copilot => "copilot_cli",
+    }
+}
+
+/// Whether this provider sends the transcript off the computer (a cloud
+/// API or a CLI): notes say so in their Sokki line.
+pub fn leaves_device(provider: &str) -> bool {
+    CLOUD_PROVIDERS.contains(&provider.trim()) || cli_kind(provider).is_some()
+}
+
+/// Model used when `cli_model` is empty. Measured in
+/// `docs/research/cli-llm-provider-2026-11.md`.
+/// The model these settings write with, as "provider|model" (as the
+/// settings window names it: "builtin|gemma-4-e4b", "claude_cli|sonnet",
+/// "codex_cli|", "anthropic|claude-opus-5-5", "local|qwen3.5:9b").
+pub fn model_key(s: &LlmSettings) -> String {
+    let provider = s.provider.trim();
+    if provider == BUILTIN {
+        return format!("{BUILTIN}|{}", BUILTIN_MODEL.id);
+    }
+    if let Some(kind) = cli_kind(provider) {
+        let m = match s.cli_model.trim() {
+            "" => default_cli_model(kind),
+            m => m,
+        };
+        return format!("{provider}|{m}");
+    }
+    if CLOUD_PROVIDERS.contains(&provider) {
+        let m = match s.cloud_model.trim() {
+            "" => default_cloud_model(provider),
+            m => m,
+        };
+        return format!("{provider}|{m}");
+    }
+    format!("local|{}", s.model.trim())
+}
+
+pub fn default_cli_model(kind: CliKind) -> &'static str {
+    match kind {
+        // Sonnet: notes as good as Opus's (4.9 of 5 both, R16 set) and
+        // faster (Robin, 3 Dec 2026: "opus ist ja eh nicht besser").
+        CliKind::Claude => "sonnet",
+        // Empty: Codex's own default (Sokki ignores the person's
+        // config.toml, so this is Codex's built-in choice).
+        CliKind::Codex => "",
+        // Empty: the model in the person's own OpenCode config.
+        CliKind::OpenCode => "",
+        // Empty: the model the person picked in Antigravity.
+        CliKind::Antigravity => "",
+        // Empty: Copilot picks ("Auto"); Copilot Free offers no other
+        // choice (docs.github.com/en/copilot/get-started/plans, Dec 2026).
+        CliKind::Copilot => "",
+    }
+}
+
+/// Where the CLI is: `explicit` if it is a file, else, in this order, the
+/// first match on Sokki's PATH, in the folders CLIs are usually installed
+/// to (an app started from Finder has none of the shell's PATH), what the
+/// person's login shell finds (`$SHELL -lic 'command -v claude'`: nvm,
+/// asdf, custom PATHs), and the CLI the Claude or ChatGPT desktop app ships
+/// with. A found path is remembered until it disappears.
+pub fn find_cli(kind: CliKind, explicit: &str) -> Option<PathBuf> {
+    let explicit = explicit.trim();
+    if !explicit.is_empty() {
+        let p = PathBuf::from(explicit);
+        return p.is_file().then_some(p);
+    }
+    let lock = || FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let missed = || MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = || lock().get(&kind).filter(|p| is_executable(p)).cloned();
+    if let Some(p) = cached() {
+        return Some(p);
+    }
+    // The usual folders are looked in every time (a few file checks), so a
+    // CLI the person just installed there shows at once. Only the login
+    // shell (up to 5 s) waits a while after a miss: the Workflows and
+    // Aufgaben pages ask every few seconds (second review 17.12.2026).
+    // Not with SOKKI_CLI_DIRS (tests change the folders between looks).
+    let tests = std::env::var_os("SOKKI_CLI_DIRS").is_some_and(|d| !d.is_empty());
+    let quick = in_usual_dirs(kind);
+    if quick.is_some() || tests {
+        if let Some(p) = &quick {
+            lock().insert(kind, p.clone());
+            missed().remove(&kind);
+        }
+        return quick;
+    }
+    // One search at a time: a caller that comes meanwhile waits for it and
+    // takes its answer, instead of starting a shell of its own or reading
+    // "missing" while the first one still looks.
+    let one = SEARCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(kind)
+        .or_default()
+        .clone();
+    let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = cached() {
+        return Some(p);
+    }
+    let home = meeting_core::cli_llm::home_dir();
+    let recent_miss = missed()
+        .get(&kind)
+        .is_some_and(|at| at.elapsed() < MISS_PATIENCE);
+    if recent_miss {
+        return app_bundled_cli(kind, &home);
+    }
+    let found = login_shell_finds(kind.binary()).or_else(|| app_bundled_cli(kind, &home));
+    match &found {
+        Some(p) => {
+            log::info!("{} found: {}", kind.label(), p.display());
+            lock().insert(kind, p.clone());
+            missed().remove(&kind);
+        }
+        None => {
+            lock().remove(&kind);
+            missed().insert(kind, std::time::Instant::now());
+        }
+    }
+    found
+}
+
+/// Held while the login shell looks for a CLI ([`find_cli`]), one per
+/// CLI: a lookup for Claude never waits for a search for Codex.
+#[allow(clippy::type_complexity)]
+static SEARCH: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<CliKind, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How long a CLI that wasn't found counts as not there ([`find_cli`]).
+const MISS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+static MISSED: std::sync::LazyLock<std::sync::Mutex<HashMap<CliKind, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+static FOUND: std::sync::LazyLock<std::sync::Mutex<HashMap<CliKind, PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Forgets where the CLI was, so the next [`find_cli`] looks again (after
+/// Sokki installed it).
+pub fn forget_found(kind: CliKind) {
+    FOUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&kind);
+    MISSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&kind);
+}
+
+/// The CLI on Sokki's PATH or in the folders CLIs are usually installed
+/// to ([`find_cli`]): only file checks. With SOKKI_CLI_DIRS (tests) only
+/// those folders, so the CLIs on this Mac stay out of it.
+fn in_usual_dirs(kind: CliKind) -> Option<PathBuf> {
+    let names = kind.file_names();
+    let in_dirs = |dirs: Vec<PathBuf>| {
+        dirs.into_iter()
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
+            .find(|p| is_executable(p))
+    };
+    if let Some(dirs) = std::env::var_os("SOKKI_CLI_DIRS").filter(|d| !d.is_empty()) {
+        return in_dirs(std::env::split_paths(&dirs).collect());
+    }
+    let home = meeting_core::cli_llm::home_dir();
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(meeting_core::cli_llm::extra_dirs(&home));
+    in_dirs(dirs)
+}
+
+/// What the person's login shell finds for `name`, asked with a 5-second
+/// limit (a slow shell profile must not hang Sokki).
+fn login_shell_finds(name: &str) -> Option<PathBuf> {
+    // Windows has no login shell; PATH and the usual folders were it.
+    if cfg!(windows) {
+        return None;
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut child = std::process::Command::new(shell)
+        .args(["-lic", &format!("command -v {name}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    use std::io::Read;
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('/'))
+        .map(PathBuf::from)
+        .find(|p| is_executable(p))
+}
+
+/// The CLI a desktop app brings along: the Claude app keeps Claude Code
+/// under Application Support (one folder per version, the newest wins), the
+/// ChatGPT app ships `codex` in its bundle.
+fn app_bundled_cli(kind: CliKind, home: &std::path::Path) -> Option<PathBuf> {
+    match kind {
+        CliKind::Claude => {
+            let root = home.join("Library/Application Support/Claude/claude-code");
+            let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            // "2.1.10" after "2.1.9": compare the numbers, not the text.
+            let key = |p: &PathBuf| -> Vec<u64> {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .split('.')
+                    .map(|x| x.parse().unwrap_or(0))
+                    .collect()
+            };
+            versions.sort_by_key(key);
+            versions.into_iter().rev().find_map(|v| {
+                std::fs::read_dir(v)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path().join("claude.app/Contents/MacOS/claude"))
+                    .find(|p| is_executable(p))
+            })
+        }
+        CliKind::Codex => [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+            "/Applications/Codex.app/Contents/Resources/codex",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| is_executable(p)),
+        CliKind::OpenCode | CliKind::Antigravity | CliKind::Copilot => None,
+    }
+}
+
+fn is_executable(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// A CLI found on this computer, for the hint and the settings screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundCli {
+    /// "claude_cli", "codex_cli" or "copilot_cli".
+    pub provider: String,
+    pub path: String,
+    /// Signed in, asked without spending tokens; `None`: couldn't ask.
+    pub logged_in: Option<bool>,
+}
+
+/// Looks for the CLIs once in the background at startup, so the first job
+/// and the settings page find them at once; logs what it found.
+pub fn find_clis_in_background() {
+    std::thread::spawn(|| {
+        let found = found_clis();
+        if found.is_empty() {
+            log::info!("No Claude Code, Codex or GitHub Copilot CLI found");
+        }
+        for c in found {
+            log::info!(
+                "CLI {} at {} ({})",
+                c.provider,
+                c.path,
+                match c.logged_in {
+                    Some(true) => "signed in",
+                    Some(false) => "signed out",
+                    None => "login state unknown",
+                }
+            );
+        }
+    });
+}
+
+/// The CLIs installed here, each with its login state. Takes a second or
+/// two (it asks each CLI, all at once); call it off the main thread.
+pub fn found_clis() -> Vec<FoundCli> {
+    std::thread::scope(|sc| {
+        let asks: Vec<_> = CliKind::ALL
+            .into_iter()
+            // Not offered while it would keep every transcript
+            // (`cli_llm::AGY_FORGETS_VERIFIED`).
+            .filter(|k| *k != CliKind::Antigravity || meeting_core::cli_llm::agy_allowed())
+            .map(|k| {
+                sc.spawn(move || {
+                    let path = find_cli(k, "")?;
+                    Some(FoundCli {
+                        provider: cli_provider(k).into(),
+                        logged_in: meeting_core::cli_llm::logged_in(k, &path),
+                        path: path.to_string_lossy().into_owned(),
+                    })
+                })
+            })
+            .collect();
+        asks.into_iter()
+            .filter_map(|a| a.join().ok().flatten())
+            .collect()
+    })
+}
+
+// ------------------------------------------------------- Claude Code logins
+
+/// Config folders known to be signed out ([`claude_accounts`]): left out
+/// of the logins asked, so a job doesn't start Claude Code for nothing.
+static SIGNED_OUT: std::sync::LazyLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn expand(path: &str, home: &std::path::Path) -> Option<PathBuf> {
+    let p = path.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let p = match p.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if p == "~" => home.to_path_buf(),
+        None => PathBuf::from(p),
+    };
+    Some(p.components().collect())
+}
+
+/// Where a Claude Code login came from, for the settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeDirSource {
+    /// `~/.claude`, the default.
+    Default,
+    /// A Claude provider instance of T3 Code (its `homePath`).
+    T3,
+    /// `CLAUDE_CONFIG_DIR` in Sokki's environment.
+    Env,
+    /// `meetings.cli_claude_config_dirs`.
+    Settings,
+}
+
+/// Claude Code's logins besides the default one, in the order they are
+/// asked, each with where it came from:
+/// 1. T3 Code's Claude provider instances with a `homePath` (T3 runs them
+///    with `CLAUDE_CONFIG_DIR=<homePath>`),
+/// 2. `CLAUDE_CONFIG_DIR`, when Sokki was started with one,
+/// 3. the folders in `s.claude_config_dirs`.
+///
+/// Only folders that exist, each once, never `~/.claude` itself (that is
+/// the default login). Reads files only; whether a folder is signed in is
+/// asked in [`claude_accounts`].
+/// Tests: `SOKKI_T3_SETTINGS` names T3's settings file; with
+/// `SOKKI_CLI_DIRS` set and it unset, T3 and the environment are left out.
+pub fn claude_dirs(s: &LlmSettings) -> Vec<(PathBuf, ClaudeDirSource)> {
+    let home = home();
+    let isolated = std::env::var_os("SOKKI_CLI_DIRS").is_some_and(|d| !d.is_empty());
+    let mut found: Vec<(PathBuf, ClaudeDirSource)> = Vec::new();
+    let t3 = std::env::var_os("SOKKI_T3_SETTINGS")
+        .map(PathBuf::from)
+        .or_else(|| (!isolated).then(|| home.join(".t3/userdata/settings.json")));
+    if let Some(v) = t3
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    {
+        if let Some(instances) = v["providerInstances"].as_object() {
+            for inst in instances.values() {
+                if inst["driver"] != "claudeAgent" || inst["enabled"] == false {
+                    continue;
+                }
+                if let Some(p) = inst["config"]["homePath"]
+                    .as_str()
+                    .and_then(|p| expand(p, &home))
+                {
+                    found.push((p, ClaudeDirSource::T3));
+                }
+            }
+        }
+    }
+    if !isolated {
+        if let Some(p) = std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .and_then(|p| expand(&p, &home))
+        {
+            found.push((p, ClaudeDirSource::Env));
+        }
+    }
+    for d in &s.claude_config_dirs {
+        if let Some(p) = expand(d, &home) {
+            found.push((p, ClaudeDirSource::Settings));
+        }
+    }
+    let default = home.join(".claude");
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(p, _)| *p != default && p.is_dir() && seen.insert(p.clone()));
+    found
+}
+
+/// Hands Claude Code's other logins ([`claude_dirs`], minus those found
+/// signed out) to the CLI backend. Reads a file or two; every job does it,
+/// so a changed setting or a new T3 instance counts at once.
+pub fn sync_claude_dirs(s: &LlmSettings) {
+    let out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    meeting_core::cli_llm::set_claude_dirs(
+        claude_dirs(s)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| !out.contains(p))
+            .collect(),
+    );
+}
+
+/// One Claude Code login, for the settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeAccount {
+    /// Its config folder; `None`: the default (`~/.claude`).
+    pub dir: Option<String>,
+    pub source: ClaudeDirSource,
+    /// Signed in; `None`: couldn't ask.
+    pub logged_in: Option<bool>,
+    pub email: Option<String>,
+    /// "max", "pro", …
+    pub plan: Option<String>,
+    /// At its usage limit until then (Unix seconds).
+    pub limited_until: Option<i64>,
+    /// The next request runs under it.
+    pub writing: bool,
+}
+
+/// Claude Code's logins on this Mac, each with its state: the default one
+/// first, then [`claude_dirs`]. Asks each (about a second per login, no
+/// tokens); call it off the main thread. Remembers the signed-out ones, so
+/// jobs leave them out until they are signed in again.
+pub fn claude_accounts(s: &LlmSettings) -> Vec<ClaudeAccount> {
+    use meeting_core::cli_llm;
+    let Some(path) = find_cli(CliKind::Claude, &s.cli_path) else {
+        return Vec::new();
+    };
+    let mut all: Vec<(Option<PathBuf>, ClaudeDirSource)> = vec![(None, ClaudeDirSource::Default)];
+    all.extend(claude_dirs(s).into_iter().map(|(p, src)| (Some(p), src)));
+    let states: Vec<Option<cli_llm::AuthStatus>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = all
+            .iter()
+            .map(|(dir, _)| {
+                let path = &path;
+                sc.spawn(move || cli_llm::auth_status(CliKind::Claude, path, dir.as_deref()))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    {
+        let mut out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        out.clear();
+        for ((dir, _), st) in all.iter().zip(&states) {
+            if let (Some(d), Some(st)) = (dir, st) {
+                if !st.logged_in {
+                    out.push(d.clone());
+                }
+            }
+        }
+    }
+    sync_claude_dirs(s);
+    // The next request runs under the first login signed in and not at its
+    // limit (a signed-out one hands it on, `cli_llm::run`).
+    let mut writing_found = false;
+    all.into_iter()
+        .zip(states)
+        .map(|((dir, source), st)| {
+            let st_in = st.as_ref().map(|a| a.logged_in);
+            let limited = cli_llm::account_limited_until(&path, dir.as_deref());
+            let writing = !writing_found && st_in != Some(false) && limited.is_none();
+            writing_found |= writing;
+            ClaudeAccount {
+                writing,
+                dir: dir.map(|d| d.to_string_lossy().into_owned()),
+                source,
+                logged_in: st_in,
+                email: st.as_ref().and_then(|a| a.email.clone()),
+                plan: st.and_then(|a| a.plan),
+                limited_until: limited,
+            }
+        })
+        .collect()
+}
+
+/// The built-in model's settings, when `s` uses a CLI and the built-in
+/// model is there to take over if the CLI fails.
+pub fn builtin_fallback(s: &LlmSettings) -> Option<LlmSettings> {
+    if cli_kind(&s.provider).is_none() || !builtin_model_present() {
+        return None;
+    }
+    Some(LlmSettings {
+        provider: BUILTIN.into(),
+        ..s.clone()
+    })
+}
+
+/// Until when (Unix seconds) the CLI these settings use rests after a
+/// used-up usage limit; `None` when it may be asked (or isn't a CLI).
+pub fn cli_limited_until(s: &LlmSettings) -> Option<i64> {
+    let kind = cli_kind(&s.provider)?;
+    sync_claude_dirs(s);
+    meeting_core::cli_llm::limited_until(kind, &find_cli(kind, &s.cli_path)?)
+}
+
+/// Forgets the CLI's usage limit, so the next job asks it again (the
+/// person's "Try now"). Returns whether a limit was held.
+pub fn retry_cli_now(s: &LlmSettings) -> bool {
+    cli_kind(&s.provider)
+        .and_then(|kind| find_cli(kind, &s.cli_path))
+        .is_some_and(|path| meeting_core::cli_llm::clear_limit(&path))
+}
 
 /// Model used when `cloud_model` is empty.
 pub fn default_cloud_model(provider: &str) -> &'static str {
@@ -266,6 +1016,18 @@ pub fn default_cloud_model(provider: &str) -> &'static str {
 /// "you" for the person whose notes these are.
 pub fn config(s: &LlmSettings, user_name: &str) -> LlmConfig {
     let provider = s.provider.trim();
+    if let Some(kind) = cli_kind(provider) {
+        let model = match s.cli_model.trim() {
+            "" => default_cli_model(kind).to_string(),
+            m => m.to_string(),
+        };
+        let path = find_cli(kind, &s.cli_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| kind.binary().to_string());
+        let mut cfg = LlmConfig::cli(kind, path, model);
+        cfg.user_name = Some(user_name.to_string());
+        return cfg;
+    }
     if CLOUD_PROVIDERS.contains(&provider) {
         let model = match s.cloud_model.trim() {
             "" => default_cloud_model(provider).to_string(),
@@ -296,6 +1058,8 @@ pub fn config(s: &LlmSettings, user_name: &str) -> LlmConfig {
         cfg.context_tokens = BUILTIN_MODEL.context;
         cfg.keep_alive = None;
         cfg.user_name = Some(user_name.to_string());
+        // Halves Gemma's mix-ups of topics and owners (R16).
+        cfg.speaker_turns = true;
         return cfg;
     }
     let base = s.base_url.trim().trim_end_matches('/').to_string();
@@ -321,6 +1085,8 @@ pub fn is_ollama(base: &str) -> bool {
 pub struct Status {
     /// "ready", "no_key", "no_ollama", "not_running", "model_missing" or
     /// "error". The built-in model is "ready", "model_missing" or "error".
+    /// A CLI is "ready", "no_cli" (not found), "logged_out" or "limited"
+    /// (its usage limit is used up; `detail`: until when, Unix seconds).
     pub state: String,
     /// Model name, or the error text for "error".
     pub detail: String,
@@ -351,7 +1117,7 @@ fn ollama_installed() -> bool {
     ollama_binaries().iter().any(|b| b.exists())
 }
 
-fn quick_agent(secs: u64) -> ureq::Agent {
+pub(crate) fn quick_agent(secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(secs)))
         .build()
@@ -433,6 +1199,45 @@ pub fn check(s: &LlmSettings, user_name: &str, probe: bool) -> Status {
 fn check_with(s: &LlmSettings, user_name: &str, probe: bool, patience: Duration) -> Status {
     let cfg = config(s, user_name);
     let provider = s.provider.trim();
+    if let Some(kind) = cli_kind(provider) {
+        let label = if cfg.model.is_empty() {
+            kind.label().to_string()
+        } else {
+            cfg.model.clone()
+        };
+        let Some(path) = find_cli(kind, &s.cli_path) else {
+            return status("no_cli", kind.binary());
+        };
+        sync_claude_dirs(s);
+        if let Some(until) = meeting_core::cli_llm::limited_until(kind, &path) {
+            return status("limited", until.to_string());
+        }
+        // Signed out only when no login is signed in.
+        let signed_in = meeting_core::cli_llm::accounts(kind)
+            .iter()
+            .map(|a| meeting_core::cli_llm::auth_status(kind, &path, a.as_deref()))
+            .map(|a| a.map(|a| a.logged_in))
+            .reduce(|a, b| match (a, b) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            })
+            .flatten();
+        return match signed_in {
+            Some(false) => status("logged_out", label),
+            _ if !probe => status("ready", label),
+            _ => {
+                let llm = meeting_core::summary::LlmSummarizer::new(LlmConfig {
+                    timeout: Duration::from_secs(90),
+                    ..cfg.clone()
+                });
+                match llm.chat_plain("Answer with the single word OK.", "Ping") {
+                    Ok(_) => status("ready", label),
+                    Err(e) => status("error", format!("{e:#}")),
+                }
+            }
+        };
+    }
     if CLOUD_PROVIDERS.contains(&provider) {
         if cfg.api_key.is_none() {
             return status("no_key", &cfg.model);
@@ -632,6 +1437,16 @@ pub fn prepare(s: &LlmSettings, user_name: &str) -> std::thread::JoinHandle<()> 
 /// cloud provider). Logs why not.
 pub fn is_ready(s: &LlmSettings, user_name: &str) -> bool {
     let st = check(s, user_name, false);
+    if st.state != "ready" && builtin_fallback(s).is_some() {
+        // A CLI that is missing or signed out: the job runs anyway, fails
+        // fast, tells the person and the built-in model writes it.
+        log::warn!(
+            "Language model: {} ({}); the built-in model takes over",
+            st.state,
+            st.detail
+        );
+        return true;
+    }
     if st.state != "ready" {
         log::warn!("Language model not ready: {} ({})", st.state, st.detail);
     }
@@ -725,7 +1540,9 @@ pub fn open(s: &LlmSettings, user_name: &str) -> Result<Llm> {
 /// while a meeting records.
 pub fn open_with(s: &LlmSettings, user_name: &str, background: bool) -> Result<Llm> {
     let mut cfg = config(s, user_name);
-    let local = !CLOUD_PROVIDERS.contains(&s.provider.trim());
+    let local = !leaves_device(&s.provider);
+    // A CLI started while a meeting records runs in the background band.
+    cfg.background = background;
     if local {
         if let Some(f) = BEFORE_LOCAL_JOB.get() {
             f();
@@ -740,7 +1557,15 @@ pub fn open_with(s: &LlmSettings, user_name: &str, background: bool) -> Result<L
             _job: job,
         });
     }
-    let server = start_server(&BUILTIN_MODEL, background)?;
+    // A model loaded during the meeting is taken, unless this job belongs
+    // in the background band (a title while a meeting records).
+    let server = match take_preloaded().filter(|_| !background) {
+        Some(server) => {
+            log::info!("Built-in language model: the one loaded during the meeting");
+            server
+        }
+        None => start_server(&BUILTIN_MODEL, background)?,
+    };
     cfg.base_url = server.base_url();
     cfg.api_key = Some(server.key.clone());
     Ok(Llm {
@@ -750,12 +1575,110 @@ pub fn open_with(s: &LlmSettings, user_name: &str, background: bool) -> Result<L
     })
 }
 
+/// What the host does when a CLI job fails or works: raise and clear its
+/// notice (the Mac app: `notices::raise`). Set once at startup.
+pub struct CliEvents {
+    /// The CLI failed; `fell_back`: the built-in model does the job instead.
+    pub failed: fn(&meeting_core::cli_llm::CliError, bool),
+    /// A CLI job worked: a notice about an earlier failure can go.
+    pub succeeded: fn(CliKind),
+}
+
+static CLI_EVENTS: std::sync::OnceLock<CliEvents> = std::sync::OnceLock::new();
+
+/// Sets what happens when a CLI job fails or works. Once; later calls are
+/// ignored.
+pub fn set_cli_events(events: CliEvents) {
+    let _ = CLI_EVENTS.set(events);
+}
+
+/// Runs one job (a summary, a title, an answer) with the person's language
+/// model. When that is a CLI and the job fails, the host hears why
+/// ([`set_cli_events`]) and the built-in model does the job instead, if it
+/// is downloaded. Every other provider runs as [`open_with`] does.
+/// Returns the job's result and whether the built-in model did it instead.
+pub fn run_job<T>(
+    s: &LlmSettings,
+    user_name: &str,
+    background: bool,
+    job: impl Fn(&Llm) -> Result<T>,
+) -> Result<(T, bool)> {
+    let Some(kind) = cli_kind(&s.provider) else {
+        return Ok((job(&open_with(s, user_name, background)?)?, false));
+    };
+    sync_claude_dirs(s);
+    let started = std::time::Instant::now();
+    let result = open_with(s, user_name, background).and_then(|m| job(&m));
+    let e = match result {
+        Ok(v) => {
+            if let Some(ev) = CLI_EVENTS.get() {
+                (ev.succeeded)(kind);
+            }
+            return Ok((v, false));
+        }
+        Err(e) => e,
+    };
+    let cli_err = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<meeting_core::cli_llm::CliError>())
+        .cloned()
+        .unwrap_or_else(|| meeting_core::cli_llm::CliError {
+            kind,
+            failure: meeting_core::cli_llm::CliFailure::Failed,
+            detail: format!("{e:#}"),
+            resets_at: None,
+            held: false,
+        });
+    let fallback = builtin_fallback(s);
+    if cli_err.held {
+        // The limit was reported when it was hit; the CLI rests until it
+        // resets and this job goes straight to the built-in model.
+        log::info!(
+            "Language model: {} rests after its usage limit; {}",
+            kind.label(),
+            if fallback.is_some() {
+                "the built-in model does the job"
+            } else {
+                "no built-in model to do the job"
+            }
+        );
+    } else {
+        log::warn!(
+            "Language model: {} job failed after {:.1} s ({}): {cli_err}; {}",
+            kind.label(),
+            started.elapsed().as_secs_f64(),
+            cli_err.failure.code(),
+            if fallback.is_some() {
+                "the built-in model takes over"
+            } else {
+                "no built-in model to take over"
+            }
+        );
+        if let Some(ev) = CLI_EVENTS.get() {
+            (ev.failed)(&cli_err, fallback.is_some());
+        }
+    }
+    let Some(fb) = fallback else {
+        return Err(e);
+    };
+    let started = std::time::Instant::now();
+    let out = open_with(&fb, user_name, background).and_then(|m| job(&m));
+    log::info!(
+        "Language model: built-in fallback {} in {:.1} s",
+        if out.is_ok() { "worked" } else { "failed too" },
+        started.elapsed().as_secs_f64()
+    );
+    out.map(|v| (v, true))
+}
+
 /// How long loading the built-in model may take.
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Starts the server and stops it with the parent: when Sokki's end of
 /// stdin closes (Sokki exits, crashes, or drops [`Server`]), the shell
-/// stops llama-server, so no model is left holding memory.
+/// stops llama-server, so no model is left holding memory. (Windows: a job
+/// object does it, [`end_with_sokki`].)
+#[cfg(unix)]
 const WATCHDOG: &str = r#"exec 3<&0
 "$@" </dev/null 3<&- &
 pid=$!
@@ -796,39 +1719,87 @@ impl Server {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn start(bin: &std::path::Path, m: &BuiltinModel, background: bool) -> Result<Server> {
-        use std::process::{Command, Stdio};
+    fn start(bin: &std::path::Path, m: &BuiltinModel, band: Band) -> Result<Server> {
+        use std::ffi::OsString;
         let model = file_path(m.file).context("No folder for the model")?;
-        let context = m.context;
+        let mut args: Vec<OsString> = vec!["--model".into(), model.into()];
+        // One request at a time, with the model's context.
+        args.extend([
+            "--ctx-size".into(),
+            m.context.to_string().into(),
+            "--parallel".into(),
+            "1".into(),
+        ]);
+        // The summary asks for JSON directly and a dictation is cleaned
+        // as it is spoken; both models would think first otherwise.
+        args.extend(["--jinja", "--reasoning", "off"].map(OsString::from));
+        // The model's own sampling defaults (see `BuiltinModel::sampling`).
+        args.extend(m.sampling.iter().map(OsString::from));
+        // No prompt cache in RAM (default 8 GB), no chat page.
+        args.extend(["--cache-ram", "0", "--no-ui"].map(OsString::from));
+        if let Some(draft) = m.draft {
+            let path = file_path(draft.file).context("No folder for the model")?;
+            args.extend([
+                "--spec-type".into(),
+                "draft-mtp".into(),
+                "--model-draft".into(),
+                path.into(),
+            ]);
+        }
+        Server::spawn(bin, m.id, args, band)
+    }
+
+    /// Starts llama-server with `args` (a model and its options) behind the
+    /// watchdog, on a free port with a fresh key, and waits until it
+    /// answers.
+    pub(crate) fn spawn(
+        bin: &std::path::Path,
+        label: &str,
+        args: Vec<std::ffi::OsString>,
+        band: Band,
+    ) -> Result<Server> {
+        use std::process::{Command, Stdio};
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
         let key = random_key();
         let t0 = std::time::Instant::now();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(WATCHDOG).arg("sokki-llm");
-        if background && cfg!(target_os = "macos") {
-            cmd.args(["/usr/sbin/taskpolicy", "-b"]);
-        }
-        cmd.arg(bin)
-            .arg("--model")
-            .arg(model)
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(WATCHDOG).arg("sokki-llm");
+            if cfg!(target_os = "macos") {
+                match band {
+                    Band::Normal => {}
+                    Band::Background => {
+                        cmd.args(["/usr/sbin/taskpolicy", "-b"]);
+                    }
+                    Band::ThrottledReads => {
+                        cmd.args(["/usr/sbin/taskpolicy", "-d", "throttle"]);
+                    }
+                }
+            }
+            cmd.arg(bin);
+            cmd
+        };
+        // Windows: the server itself, without a console window, below
+        // normal priority in the background band.
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            let mut cmd = Command::new(bin);
+            let priority = match band {
+                Band::Background => BELOW_NORMAL_PRIORITY_CLASS,
+                Band::Normal | Band::ThrottledReads => 0,
+            };
+            cmd.creation_flags(CREATE_NO_WINDOW | priority);
+            cmd
+        };
+        cmd.args(&args)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["--api-key", &key])
-            // One request at a time, with the model's context.
-            .args(["--ctx-size", &context.to_string(), "--parallel", "1"])
-            // The summary asks for JSON directly and a dictation is cleaned
-            // as it is spoken; both models would think first otherwise.
-            .args(["--jinja", "--reasoning", "off"])
-            // The model's own sampling defaults (see `BuiltinModel::sampling`).
-            .args(m.sampling)
-            // No prompt cache in RAM (default 8 GB), no chat page.
-            .args(["--cache-ram", "0", "--no-ui"]);
-        if let Some(draft) = m.draft {
-            let path = file_path(draft.file).context("No folder for the model")?;
-            cmd.args(["--spec-type", "draft-mtp", "--model-draft"])
-                .arg(path);
-        }
+            .args(["--api-key", &key]);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -837,6 +1808,8 @@ impl Server {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
+        #[cfg(windows)]
+        end_with_sokki(&child);
         let stdin = child.stdin.take();
         let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         if let Some(err) = child.stderr.take() {
@@ -882,14 +1855,69 @@ impl Server {
             std::thread::sleep(Duration::from_millis(250));
         }
         log::info!(
-            "Built-in language model {} loaded in {:.1} s",
-            m.id,
+            "Built-in model {label} loaded in {:.1} s",
             t0.elapsed().as_secs_f64()
         );
         Ok(server)
     }
 }
 
+/// Windows: puts `child` into a job that ends every process in it when
+/// Sokki ends (the job's last handle closes with Sokki's process, crash
+/// included), so no model is left holding memory.
+#[cfg(windows)]
+pub fn end_with_sokki(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| {
+        // SAFETY: plain Win32 calls; the job handle lives as long as Sokki.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            Some(job.0 as usize)
+        }
+    });
+    let Some(job) = job else {
+        log::warn!("No job object: a process Sokki started may outlive it");
+        return;
+    };
+    // SAFETY: the job handle above and the child's own process handle.
+    let assigned = unsafe {
+        AssignProcessToJobObject(
+            HANDLE(*job as *mut std::ffi::c_void),
+            HANDLE(child.as_raw_handle()),
+        )
+    };
+    if let Err(e) = assigned {
+        log::warn!("A process Sokki started may outlive it: {e}");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        log::info!("Built-in language model stopped");
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
         // Closing stdin makes the watchdog stop llama-server.
@@ -931,7 +1959,7 @@ fn random_key() -> String {
 
 /// Downloads one model file to `dest`, resuming a partial download and
 /// checking its SHA-256 before it is used.
-fn download_file(
+pub(crate) fn download_file(
     m: &ModelFile,
     dest: &std::path::Path,
     progress: &mut dyn FnMut(PullProgress),
@@ -951,13 +1979,53 @@ fn download_file(
         .timeout_recv_body(Some(Duration::from_secs(60)))
         .build()
         .into();
-    let mut req = agent.get(m.url);
-    if have > 0 && have < m.size {
-        req = req.header("Range", &format!("bytes={have}-"));
-    }
-    let mut resp = req
-        .call()
-        .with_context(|| format!("downloading {}", m.url))?;
+    // The sokki.org link gets a short timeout, so a sokki.org that is down
+    // costs seconds, not the 30 s a model host may need. It only answers with
+    // the redirect: following it under the same 5 s cut every download of
+    // the built-in model and the search model off 5 s in ("timeout: receive
+    // response", 6 of 6 tries, 4.12.2026), so the file itself comes through
+    // the ordinary agent.
+    let via_agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(crate::download_link::VIA_TIMEOUT))
+        .timeout_recv_response(Some(crate::download_link::VIA_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .into();
+    let call_with = |agent: &ureq::Agent, url: &str| {
+        let mut req = agent.get(url);
+        if have > 0 && have < m.size {
+            req = req.header("Range", &format!("bytes={have}-"));
+        }
+        req.call()
+    };
+    let call = |url: &str| call_with(&agent, url);
+    // Through sokki.org, which counts the download; straight from the host
+    // when that fails (crate::download_link).
+    let via = crate::download_link::via_sokki(m.url).map(|v| {
+        let answer = via_agent.get(&v).call()?;
+        let to = answer
+            .headers()
+            .get("location")
+            .and_then(|l| l.to_str().ok())
+            .filter(|_| answer.status().is_redirection())
+            .map(str::to_string);
+        match to {
+            Some(to) => call(&to),
+            // No redirect: sokki.org refused; the caller downloads directly.
+            None => Err(ureq::Error::StatusCode(answer.status().as_u16())),
+        }
+    });
+    let mut resp = match via {
+        Some(Ok(resp)) => resp,
+        Some(Err(e)) => {
+            log::info!(
+                "sokki.org link for {} failed ({e}); downloading directly",
+                m.url
+            );
+            call(m.url).with_context(|| format!("downloading {}", m.url))?
+        }
+        None => call(m.url).with_context(|| format!("downloading {}", m.url))?,
+    };
     let resumed = resp.status().as_u16() == 206;
     let mut out = std::fs::OpenOptions::new()
         .create(true)
@@ -967,7 +2035,14 @@ fn download_file(
         .open(&part)
         .with_context(|| format!("creating {}", part.display()))?;
     let mut done = if resumed { have } else { 0 };
-    let mut reader = resp.body_mut().with_config().limit(m.size).reader();
+    // ureq refuses a body that reaches its limit exactly ("larger than
+    // request limit" at 333,590,944 of 333,590,944 bytes, EmbeddingGemma,
+    // 30.11.): a little room, and the size check below still holds.
+    let mut reader = resp
+        .body_mut()
+        .with_config()
+        .limit(m.size + (1 << 20))
+        .reader();
     let mut buf = vec![0u8; 1 << 20];
     let mut last = std::time::Instant::now();
     loop {
@@ -1095,12 +2170,21 @@ mod tests {
         let cfg = config(&s, "Robin");
         assert_eq!(cfg.backend, Backend::OpenAiCompatible);
         assert_eq!(cfg.model, BUILTIN_MODEL.id);
-        assert_eq!(cfg.context_tokens, 16_384);
+        assert_eq!(cfg.context_tokens, 32_768);
         assert_eq!(cfg.temperature, None);
         assert_eq!(cfg.user_name.as_deref(), Some("Robin"));
+        // Speaker turns only for Gemma: they made Claude's notes worse (R16).
+        assert!(cfg.speaker_turns);
+        for provider in ["claude_cli", "anthropic", "local"] {
+            let other = LlmSettings {
+                provider: provider.into(),
+                ..Default::default()
+            };
+            assert!(!config(&other, "Robin").speaker_turns, "{provider}");
+        }
         assert!(BUILTIN_MODEL.url.contains(BUILTIN_MODEL.file));
         assert_eq!(BUILTIN_MODEL.sha256.len(), 64);
-        // Qwen's own defaults, as in Ollama: temperature 1.0, top-k 20.
+        // Gemma 4's card values, and min-p 0 as in the summary test.
         let arg = |name: &str| {
             let i = BUILTIN_MODEL
                 .sampling
@@ -1110,8 +2194,18 @@ mod tests {
             BUILTIN_MODEL.sampling[i + 1]
         };
         assert_eq!(arg("--temp"), "1.0");
-        assert_eq!(arg("--top-k"), "20");
-        assert_eq!(arg("--presence-penalty"), "1.5");
+        assert_eq!(arg("--top-p"), "0.95");
+        assert_eq!(arg("--top-k"), "64");
+        assert_eq!(arg("--min-p"), "0");
+        assert!(!BUILTIN_MODEL.sampling.contains(&"--presence-penalty"));
+    }
+
+    #[test]
+    fn summaries_and_dictation_cleanup_share_one_download() {
+        assert_eq!(BUILTIN_MODEL.files(), CLEANUP_MODEL.files());
+        assert_eq!(BUILTIN_MODEL.download_size(), 4_977_171_584 + 98_653_248);
+        assert_eq!(BUILTIN_MODEL.context, 32_768);
+        assert_eq!(CLEANUP_MODEL.context, 8_192);
     }
 
     #[test]
@@ -1148,7 +2242,34 @@ mod tests {
             m.sampling,
             ["--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
         );
-        assert_eq!(BUILTIN_MODEL.files().len(), 1);
+    }
+
+    /// The only test that sets the models folder (it is set once per run).
+    #[test]
+    fn the_replaced_9b_goes_only_once_gemma_is_there() {
+        let dir = std::env::temp_dir().join(format!("sokki-replaced-{}", std::process::id()));
+        let llm = dir.join("llm");
+        std::fs::create_dir_all(&llm).unwrap();
+        set_builtin_paths(BuiltinPaths {
+            server: None,
+            models_dir: Some(dir.clone()),
+        });
+        let old = llm.join(REPLACED_FILES[0]);
+        std::fs::write(&old, b"old model").unwrap();
+        assert!(replaced_model_waiting());
+        assert_eq!(remove_replaced_models(), 0);
+        assert!(old.exists(), "kept while Gemma is missing");
+        // Gemma's files, as sparse files of the right size.
+        for f in BUILTIN_MODEL.files() {
+            std::fs::File::create(llm.join(f.file))
+                .unwrap()
+                .set_len(f.size)
+                .unwrap();
+        }
+        assert!(!replaced_model_waiting());
+        assert_eq!(remove_replaced_models(), 9);
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1228,5 +2349,112 @@ mod tests {
         assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
         assert_eq!(cfg.model, "google/gemini-3.8-flash");
         assert!(cfg.api_key.is_none());
+    }
+
+    /// `scripts/fake-llm-cli` copied as `claude` into a fresh folder, in `mode`.
+    fn fake_claude(tag: &str, mode: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sokki-engine-fake-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake-llm-cli");
+        std::fs::copy(script, dir.join("claude")).unwrap();
+        std::fs::write(dir.join("fake-cli-mode"), mode).unwrap();
+        dir.join("claude")
+    }
+
+    static FAILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SUCCEEDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_cli_provider_is_configured_found_and_checked_without_tokens() {
+        let bin = fake_claude("check", "ok");
+        let mut s = LlmSettings {
+            provider: "claude_cli".into(),
+            cli_path: bin.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let cfg = config(&s, "Ich");
+        assert_eq!(cfg.backend, Backend::Cli(CliKind::Claude));
+        assert_eq!(cfg.model, "sonnet");
+        assert_eq!(cfg.base_url, bin.to_string_lossy());
+        assert!(
+            leaves_device("claude_cli") && leaves_device("anthropic") && !leaves_device(BUILTIN)
+        );
+        assert_eq!(check(&s, "Ich", false).state, "ready");
+        std::fs::write(bin.parent().unwrap().join("fake-cli-mode"), "logged_out").unwrap();
+        assert_eq!(check(&s, "Ich", false).state, "logged_out");
+        s.cli_path = "/nonexistent/claude".into();
+        assert_eq!(check(&s, "Ich", false).state, "no_cli");
+        // Nothing local is held while a CLI job runs.
+        s.cli_path = bin.to_string_lossy().into();
+        let job = open(&s, "Ich").unwrap();
+        assert!(!local_job_running());
+        drop(job);
+    }
+
+    #[test]
+    fn a_failing_cli_tells_the_host_and_a_working_one_clears_it() {
+        set_cli_events(CliEvents {
+            failed: |e, _| {
+                assert_eq!(e.failure, meeting_core::cli_llm::CliFailure::Limit);
+                FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+            succeeded: |_| {
+                SUCCEEDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        });
+        let bin = fake_claude("events", "limit");
+        let s = LlmSettings {
+            provider: "claude_cli".into(),
+            cli_path: bin.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let ask = |m: &Llm| {
+            meeting_core::summary::LlmSummarizer::new(m.config())
+                .provisional_title("[00:01] Anna: Hallo.")
+        };
+        // No built-in model in tests: the error comes back, the host heard it.
+        assert!(run_job(&s, "Ich", false, ask).is_err());
+        assert_eq!(FAILED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Until it resets, the CLI isn't asked and the host isn't told again.
+        assert_eq!(check(&s, "Ich", false).state, "limited");
+        std::fs::write(bin.parent().unwrap().join("fake-cli-mode"), "ok").unwrap();
+        assert!(run_job(&s, "Ich", false, ask).is_err());
+        assert_eq!(FAILED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // "Try now" (or the reset): the next job asks it again.
+        assert!(retry_cli_now(&s));
+        assert_eq!(check(&s, "Ich", false).state, "ready");
+        let (title, fell_back) = run_job(&s, "Ich", true, ask).unwrap();
+        assert_eq!(title, "Fake meeting about the test");
+        assert!(!fell_back);
+        assert_eq!(SUCCEEDED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    /// The Mac's app folders and Unix permissions.
+    #[cfg(unix)]
+    #[test]
+    fn the_claude_apps_own_cli_is_found_newest_version_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("sokki-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = home.join("Library/Application Support/Claude/claude-code");
+        for v in ["2.1.9", "2.1.10"] {
+            let bin = root
+                .join(v)
+                .join("abc123")
+                .join("claude.app/Contents/MacOS/claude");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = app_bundled_cli(CliKind::Claude, &home).unwrap();
+        assert!(
+            found.ends_with("claude.app/Contents/MacOS/claude"),
+            "{found:?}"
+        );
+        assert!(found.to_string_lossy().contains("/2.1.10/"), "{found:?}");
+        assert!(app_bundled_cli(CliKind::Claude, &home.join("nothing")).is_none());
+        let _ = std::fs::remove_dir_all(home);
     }
 }

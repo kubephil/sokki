@@ -10,7 +10,7 @@ iroh finds it through n0's DNS, connects directly (hole punching) or
 forwards the encrypted bytes through one of n0's free public relays.
 Nothing is stored in between.
 
-- Pairing: on the Mac, Meetings → settings → Phone → switch on; scan the QR
+- Pairing: on the Mac, Notes → gear (Meeting settings) → Phone → switch on; scan the QR
   code with the phone (or paste it). The Mac then remembers the phone's key.
 - Deliberately manual: after recording, the phone tries once. If the Mac is
   off, the recording stays on the phone; **Check again** sends it and
@@ -51,16 +51,16 @@ silences the recording, a line under the clock says so
 (`SokkiRecorder.silenced()`). Check on a device:
 `adb shell dumpsys audio | grep silenced`.
 
-**No notes of phone calls** (Robin, 2026-11-24). Sokki doesn't transcribe
-phone or internet calls on the phone and doesn't try to get around Android.
+**Calls can't be recorded on the phone** (Robin, 2026-11-24): Android
+gives no app the call audio, and Sokki doesn't try to get around that.
 These ways around it were looked at and dropped:
 - rooting the phone (BCR, phone calls only);
 - the Mac posing as the phone's Bluetooth headset (you would talk to the
   Mac, not the phone);
 - importing the Pixel's own call recordings.
 
-German law (§ 201 StGB) needs the other side's OK, and a phone call has no
-chat for Sokki's notice. See MEETINGS.md, "Other people's voices".
+An iPhone call taken on the Mac is different: Sokki on the Mac asks to
+record it (Robin, 2026-11-25). See MEETINGS.md, "Other people's voices".
 
 ## Keyboard (voice typing in every app)
 
@@ -70,11 +70,23 @@ HeliBoard are marked "Sokki" in the code:
 
 - The mic is pinned at the top right of the suggestion strip. Tapping it
   starts `dev.verbatim.sokki.SokkiVoice`: microphone → Rust
-  (`src-tauri/src/keyboard_voice.rs`) → the streaming model (Nemotron
-  Streaming 3.5, as on the Mac with a streaming model) → words typed into
-  the open field about every half second, the word still being heard
-  underlined. Tap again to stop; the mic is red while listening. Numbers:
-  `asr-bench/README.md`, "Streaming".
+  (`src-tauri/src/keyboard_voice.rs`) → through the Mac (below), or on the
+  phone Parakeet Ultra in pieces (`src-tauri/src/pieces.rs`): the growing
+  piece is read every half second and stays underlined, a piece that ends
+  at a pause (6–15 s) is read whole and typed for good, at the stop only
+  the last piece is left. Tap again to stop; the mic is red while
+  listening. Numbers: `docs/research/phone-dictation-latency-2026-11.md`.
+- Through the Mac first: when the phone is paired with a Mac running Sokki
+  (phone link on), the keyboard opens the link when it opens and dictates
+  through it. The Mac reads the audio with its own model and settings
+  (Parakeet on the GPU, `meeting/phone_link.rs` `dictate_for_phone`): live
+  text every 0.5 s, underlined because it may still change, and the whole
+  dictation read once at the stop. Your own voice: 10 % of words differ
+  from the references against Nemotron's 17 %
+  (`docs/research/phone-dictation-latency-2026-11.md`). If the Mac is
+  loading or busy it says so and the phone dictates by itself; if it stops
+  answering (2.5 s without text, or 5 s after the stop) the phone takes
+  over with the audio so far.
 - Typing is plain, like Gboard without its extras (defaults in
   `latin/settings/Defaults.kt`): no word suggestions (the strip holds only
   the mic and the dictation status), no double-space period, no symbol
@@ -85,7 +97,10 @@ HeliBoard are marked "Sokki" in the code:
   included), compounds, Denglish and your own words are never changed. Any other word is compared with every word one slip away
   (a letter extra, missing or changed, two letters swapped) on one score:
   how well the word fits after the previous word, plus how likely that slip
-  is. It is replaced only when one word clearly wins. On the real keyboard
+  is. It is replaced only when one word clearly wins; with no word one slip
+  away, common words two slips away compete the same way. Which keys are
+  neighbours comes from the layout on screen, and British -ise spellings
+  count as words. On the real keyboard
   this fixes about 30% of typos with 0.6% of them wrong, and no correct word
   changed. Backspace right after a fix undoes it, and that word is kept from
   then on. Score, numbers and a replay tool: `tools/typo_model.py`;
@@ -152,7 +167,7 @@ from [wordfreq](https://github.com/rspeer/wordfreq) word frequencies (CC-BY-SA 4
 table (`assets/sokki/bigrams.bin`) is derived from sentences of the German and English
 [Wikipedia dumps](https://dumps.wikimedia.org/) (CC BY-SA 4.0) and
 [Tatoeba](https://tatoeba.org) sentences (CC BY 2.0 FR). The shared
-crates in `../crates/` stay MIT.
+crates in `../crates/` stay MIT, except `sokki-typos` and `sokki-autocorrect` (GPL-3.0-only).
 
 ## Build and test (no hands needed)
 

@@ -1,10 +1,13 @@
 // Sokki: voice typing in the keyboard. Tap the mic (top right of the
 // suggestion strip), speak, tap again. The text goes into whatever field is
-// open while you speak, as on the Mac: a streaming model adds words about
-// every half second, and words it has moved past never change, so they are
-// typed for good at once; only the word still being heard is underlined.
-// All on the phone. The speech engine is Rust
-// (mobile/src-tauri/src/keyboard_voice.rs); the model is the app's download.
+// open while you speak. Through the paired Mac when it's reachable (its
+// Parakeet on the GPU, fastest and most accurate); the whole text stays
+// underlined, as it may still change, and is typed for good at the stop.
+// Otherwise, or when the Mac stops answering, Parakeet on the phone in
+// pieces: a piece that ended at a pause is typed for good, the growing one
+// stays underlined. The speech engine is Rust
+// (mobile/src-tauri/src/keyboard_voice.rs, pieces.rs); the model is the
+// app's download.
 //
 // Feels instant: recording starts on the tap, even while the engine is
 // still loading (the audio waits and is transcribed once it's ready), and
@@ -39,9 +42,13 @@ object SokkiVoice {
     private const val ERROR = "\u0000error:"
     private const val TEXT = "\u0000text:"
     private const val FINAL = "\u0000final:"
-    const val MODEL_FILE = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"
-    /** The model before 2026-11-25; the app replaces it by itself. */
-    private const val OLD_MODEL_FILE = "parakeet-ultra-Q8_0.gguf"
+    private const val LIVE = "\u0000live:"
+    private const val PARTS = "\u0000parts:"
+    private const val DRAFT = "\u0000draft:"
+    const val MODEL_FILE = "parakeet-ultra-Q8_0.gguf"
+    /** The model from 25 to 26 Nov 2026 (Nemotron Streaming); the app
+     * replaces it by itself. */
+    private const val OLD_MODEL_FILE = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"
     /** Re-warm on keyboard open when the engine was last used this long ago:
      * Android pushes an idle keyboard's model out of memory. */
     private const val REWARM_AFTER_MS = 30_000L
@@ -71,6 +78,10 @@ object SokkiVoice {
     private var typed = 0
     /** The text as last shown. */
     private var lastText = ""
+    /** Through the Mac with its cleanup: the draft is typed and the keyboard
+     * is free again; the cleaned text, when it comes, replaces the end that
+     * changed. */
+    private var drafted = false
     /** Each start is a new session; a poll loop of an older one ends. */
     @Volatile private var session = 0
 
@@ -85,6 +96,8 @@ object SokkiVoice {
     @JvmStatic private external fun nativePush(pcm: ShortArray)
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativePoll(): String?
+    @JvmStatic private external fun nativeLinkUp(modelPath: String)
+    @JvmStatic private external fun nativeWords(items: String): String?
 
     /** Where the Sokki app keeps the speech model (its Dictate tab downloads it). */
     fun modelFile(context: Context) =
@@ -112,9 +125,13 @@ object SokkiVoice {
      * the first words took 2 s longer). */
     fun prepare(context: Context) {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (state != State.IDLE || (lastWarm != 0L && now - lastWarm < REWARM_AFTER_MS)) return
         val model = modelFile(context)
         if (!model.exists()) return
+        // The link to the Mac, every time (cheap when it's open).
+        if (libraryLoaded) Thread { nativeLinkUp(model.path) }.start()
+        // words left as typed go to the Mac's word judge; its rules come back (WordJudge)
+        if (libraryLoaded) WordJudge.sync { nativeWords(it) }
+        if (state != State.IDLE || (lastWarm != 0L && now - lastWarm < REWARM_AFTER_MS)) return
         lastWarm = now
         Thread {
             if (loadLibrary()) nativeWarmUp(model.path)
@@ -150,7 +167,7 @@ object SokkiVoice {
             val updating = File(model.parentFile, OLD_MODEL_FILE).exists()
             openApp(
                 context,
-                if (updating) "Sokki is getting its faster speech model (750 MB). Try again in a few minutes."
+                if (updating) "Sokki is getting its more accurate speech model (740 MB). Try again in a few minutes."
                 else "Download the speech model in Sokki (Dictate tab) first.",
             )
             return
@@ -162,6 +179,7 @@ object SokkiVoice {
         lead = null
         typed = 0
         lastText = ""
+        drafted = false
         val mine = ++session
         state = State.LISTENING
         onState?.invoke(State.LISTENING) // right away, on the tap
@@ -286,8 +304,17 @@ object SokkiVoice {
                 when {
                     text == DONE -> return done(mine, null)
                     text.startsWith(ERROR) -> return done(mine, text.removePrefix(ERROR))
-                    text.startsWith(TEXT) -> show(text.removePrefix(TEXT), false)
-                    text.startsWith(FINAL) -> show(text.removePrefix(FINAL), true)
+                    text.startsWith(TEXT) -> text.removePrefix(TEXT).let { show(it, maxOf(0, it.lastIndexOf(' '))) }
+                    text.startsWith(FINAL) -> text.removePrefix(FINAL).let {
+                        if (drafted) swapIn(it) else show(it, it.length)
+                    }
+                    text.startsWith(DRAFT) -> showDraft(text.removePrefix(DRAFT))
+                    text.startsWith(PARTS) -> text.removePrefix(PARTS).split('\u0001', limit = 2).let { p ->
+                        val kept = p[0]
+                        val growing = p.getOrElse(1) { "" }
+                        show(if (growing.isEmpty()) kept else "$kept $growing".trim(), kept.length)
+                    }
+                    text.startsWith(LIVE) -> showLive(text.removePrefix(LIVE))
                 }
             }
         }
@@ -331,12 +358,59 @@ object SokkiVoice {
         }
     }
 
-    /** The dictation's text so far ([final]: all of it). Words the model
-     * has moved past don't change: they're typed for good; the last word may
-     * still grow, so it stays underlined until the next text. */
-    private fun show(text: String, final: Boolean) {
+    /** Through the Mac with its cleanup, at the stop: the whole dictation,
+     * typed for good, so it can be sent at once (as the Mac's instant paste).
+     * The keyboard is free again; the cleaned text may still follow. */
+    private fun showDraft(text: String) {
+        show(text, text.length)
+        drafted = true
+        state = State.IDLE
+        onState?.invoke(State.IDLE)
+        onTyped?.invoke()
+    }
+
+    /** The cleaned text after a draft: replaces the end that changed, only
+     * while the field still ends with exactly the draft at the cursor
+     * (nothing typed, sent or moved since). Otherwise the field stays. */
+    private fun swapIn(cleaned: String) {
+        val draft = lastText
+        if (cleaned == draft || cleaned.isBlank()) return
         val ic = connection?.invoke() ?: return
-        val stable = if (final) text.length else maxOf(0, text.lastIndexOf(' '))
+        val before = ic.getTextBeforeCursor(draft.length + 1, 0)?.toString()
+        val selected = ic.getSelectedText(0)
+        if (before == null || !before.endsWith(draft) || !selected.isNullOrEmpty()) {
+            Log.i(TAG, "the field changed after the draft; it stays")
+            return
+        }
+        val same = draft.commonPrefixWith(cleaned).length
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(draft.length - same, 0)
+        ic.commitText(cleaned.substring(same), 1)
+        ic.endBatchEdit()
+        lastText = cleaned
+        Log.i(TAG, "cleaned text swapped in: ${draft.length - same} chars replaced")
+    }
+
+    /** Through the Mac: the text so far, all of it still changeable, so all
+     * underlined; the final text replaces it. */
+    private fun showLive(text: String) {
+        if (typed > 0) return show(text, maxOf(0, text.lastIndexOf(' '))) // never: the Mac's text is all-or-final
+        val ic = connection?.invoke() ?: return
+        if (text.isNotBlank()) {
+            ic.setComposingText(space(ic) + text, 1)
+            composing = true
+        } else if (composing) {
+            ic.setComposingText("", 1)
+            composing = false
+        }
+        lastText = text
+    }
+
+    /** The dictation's text so far: its first [stable] characters are
+     * typed for good (the final text: all of it), the rest stays underlined
+     * until the next text, as it may still change. */
+    private fun show(text: String, stable: Int) {
+        val ic = connection?.invoke() ?: return
         ic.beginBatchEdit()
         if (stable > typed) {
             if (!text.startsWith(lastText.substring(0, typed))) {

@@ -1,10 +1,10 @@
 //! On-device dictation. The page sends microphone audio (16 kHz, 16-bit,
-//! base64) every ~200 ms; `dictation-core` cuts it at pauses; a worker
-//! thread transcribes each piece with Parakeet as soon as it is cut and
-//! emits it. When the person stops, only the last piece is left.
+//! base64) every ~200 ms; a worker thread reads it with Parakeet in pieces
+//! (`pieces.rs`), as the keyboard does without a Mac, and emits the text
+//! whenever it changes.
 //!
-//! Events: "dictation-piece" {index, text, audio_s, ms}, "dictation-done"
-//! {after_stop_ms}, "dictation-download" {done, total}.
+//! Events: "dictation-piece" {index: 0, text: all so far, audio_s, ms},
+//! "dictation-done" {after_stop_ms}, "dictation-download" {done, total}.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -12,19 +12,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base64::Engine as _;
-use dictation_core::{Mode, Params, Segmenter};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-/// Nemotron Streaming 3.5 (32 languages, German included): the keyboard
-/// streams into it as the Mac does (`keyboard_voice.rs`); the Dictate tab
-/// reads its pieces whole.
-pub const MODEL_FILE: &str = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
-const MODEL_URL: &str = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/6d44e540bc31b0de1dbe174a3cea87f53a7f22fb/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
-/// The model before 2026-11-25 (Parakeet Ultra, not a streaming model):
-/// deleted once the new one is in, and a reason to fetch the new one by
-/// itself (the person chose on-device dictation already).
-pub const OLD_MODEL_FILE: &str = "parakeet-ultra-Q8_0.gguf";
+/// Parakeet Ultra (25 European languages): what the Mac dictates with.
+/// From 25 to 26 Nov 2026 the phone used Nemotron Streaming 3.5 (it can
+/// stream, Parakeet can't), but on Robin's own dictations it got 17 % of
+/// words different from the references against Parakeet's 10–12 %; Robin:
+/// "I'd rather have high quality than a bit faster latency."
+pub const MODEL_FILE: &str = "parakeet-ultra-Q8_0.gguf";
+const MODEL_URL: &str = "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf";
+/// The model before (Nemotron Streaming): deleted once Parakeet is in, and
+/// a reason to fetch Parakeet by itself (the person chose on-device
+/// dictation already).
+pub const OLD_MODEL_FILE: &str = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
 
 /// CPU threads for the model: all cores but two, at most 4. The engine's
 /// threads wait for each other, so when one is pushed aside (the screen,
@@ -34,6 +35,15 @@ pub const OLD_MODEL_FILE: &str = "parakeet-ultra-Q8_0.gguf";
 /// the Pixel's 8 cores and froze for ~3 s whenever both ran.
 pub fn threads() -> i32 {
     std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).clamp(1, 4) as i32)
+}
+
+/// Reads half a second of silence: touches the model and the session's
+/// buffers, so the next dictation finds them in memory.
+pub fn warm(session: &mut transcribe_cpp::Session) {
+    let _ = session.run(
+        &vec![0.0f32; 16_000 / 2],
+        &transcribe_cpp::RunOptions::default(),
+    );
 }
 
 pub struct Engine {
@@ -54,17 +64,16 @@ impl Engine {
         self.model.session_with(&options).map_err(|e| e.to_string())
     }
 
-    /// Transcribes one piece of 16 kHz mono audio.
-    pub fn run(&self, audio: &[f32]) -> String {
-        let opts = transcribe_cpp::RunOptions::default();
+    /// Runs `f` with the Dictate tab's session (made on first use).
+    fn with_session<T>(
+        &self,
+        f: impl FnOnce(&mut transcribe_cpp::Session) -> T,
+    ) -> Result<T, String> {
         let mut slot = self.session.lock().unwrap();
         if slot.is_none() {
-            *slot = self.new_session(threads()).ok();
+            *slot = Some(self.new_session(threads())?);
         }
-        slot.as_mut()
-            .and_then(|s| s.run(audio, &opts).ok())
-            .map(|r| r.text.trim().to_string())
-            .unwrap_or_default()
+        Ok(f(slot.as_mut().unwrap()))
     }
 }
 
@@ -96,20 +105,14 @@ pub fn engine_loaded() -> bool {
     ENGINE.lock().unwrap().is_some()
 }
 
-enum Job {
-    Piece(usize, Vec<f32>),
+enum Msg {
+    Audio(Vec<f32>),
     End(Instant),
-}
-
-struct Live {
-    segmenter: Segmenter,
-    tx: Sender<Job>,
-    next: usize,
 }
 
 #[derive(Default)]
 pub struct Dictation {
-    live: Mutex<Option<Live>>,
+    feed: Mutex<Option<Sender<Msg>>>,
 }
 
 fn model_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -145,7 +148,7 @@ pub fn dictation_model(app: AppHandle) -> Result<ModelInfo, String> {
 /// One download at a time: a second caller waits for the first and is done.
 static DOWNLOADING: Mutex<()> = Mutex::new(());
 
-/// Downloads the speech model (750 MB) into the app's storage, then
+/// Downloads the speech model (740 MB) into the app's storage, then
 /// deletes the previous one.
 fn download(app: &AppHandle, path: &Path) -> Result<(), String> {
     use std::io::{Read, Write};
@@ -226,66 +229,94 @@ fn engine(app: &AppHandle) -> Result<Arc<Engine>, String> {
 pub async fn dictation_load(app: AppHandle) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let t = Instant::now();
-        engine(&app).map(|_| t.elapsed().as_millis() as u64)
+        // Warm, so the first dictation doesn't build the session.
+        let e = engine(&app)?;
+        e.with_session(warm)?;
+        Ok(t.elapsed().as_millis() as u64)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// `min_s` / `max_s` override the piece lengths (for tests).
+/// Starts a dictation: a worker reads the audio in pieces (`pieces.rs`).
 #[tauri::command]
-pub async fn dictation_start(
-    app: AppHandle,
-    min_s: Option<f32>,
-    max_s: Option<f32>,
-) -> Result<(), String> {
+pub async fn dictation_start(app: AppHandle) -> Result<(), String> {
     let e = {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || engine(&app))
             .await
             .map_err(|e| e.to_string())??
     };
-    let (tx, rx) = channel::<Job>();
+    let (tx, rx) = channel::<Msg>();
+    if let Some(old) = app.state::<Dictation>().feed.lock().unwrap().replace(tx) {
+        let _ = old.send(Msg::End(Instant::now()));
+    }
     let emitter = app.clone();
     std::thread::spawn(move || {
-        for job in rx {
-            match job {
-                Job::Piece(index, audio) => {
+        let piece = |text: &str, heard: usize, ms: u128| {
+            let _ = emitter.emit(
+                "dictation-piece",
+                json!({ "index": 0, "text": text, "audio_s": heard as f64 / 16_000.0, "ms": ms as u64 }),
+            );
+        };
+        let done = |stopped: Instant| {
+            let _ = emitter.emit(
+                "dictation-done",
+                json!({ "after_stop_ms": stopped.elapsed().as_millis() as u64 }),
+            );
+        };
+        let result = e.with_session(|s| {
+            let mut live = crate::pieces::Live::default();
+            let mut shown = String::new();
+            loop {
+                // Everything that has come in, then one read if one is due.
+                let mut stopped = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Msg::Audio(audio)) => live.push(&audio),
+                        Ok(Msg::End(at)) => {
+                            stopped = Some(at);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            stopped = Some(Instant::now());
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                if let Some(at) = stopped {
                     let t = Instant::now();
-                    // Every piece is transcribed: cutting is only for speed,
-                    // no audio is ever skipped.
-                    let text = e.run(&audio);
-                    let _ = emitter.emit(
-                        "dictation-piece",
-                        json!({
-                            "index": index,
-                            "text": text,
-                            "audio_s": audio.len() as f64 / 16_000.0,
-                            "ms": t.elapsed().as_millis() as u64,
-                        }),
-                    );
+                    let heard = live.heard;
+                    let text = live.finish(s);
+                    piece(&text, heard, t.elapsed().as_millis());
+                    return Some(at);
                 }
-                Job::End(stopped) => {
-                    let _ = emitter.emit(
-                        "dictation-done",
-                        json!({ "after_stop_ms": stopped.elapsed().as_millis() as u64 }),
-                    );
-                    break;
+                let t = Instant::now();
+                match live.step(s) {
+                    Some(update) => {
+                        let text = update.text();
+                        if text != shown {
+                            piece(&text, live.heard, t.elapsed().as_millis());
+                            shown = text;
+                        }
+                    }
+                    None => match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(Msg::Audio(audio)) => live.push(&audio),
+                        Ok(Msg::End(at)) => {
+                            let t = Instant::now();
+                            let heard = live.heard;
+                            let text = live.finish(s);
+                            piece(&text, heard, t.elapsed().as_millis());
+                            return Some(at);
+                        }
+                        Err(_) => {}
+                    },
                 }
             }
-        }
-    });
-    *app.state::<Dictation>().live.lock().unwrap() = Some(Live {
-        segmenter: Segmenter::new(Mode::Pauses({
-            let d = Params::default();
-            Params {
-                min_s: min_s.unwrap_or(d.min_s),
-                max_s: max_s.unwrap_or(d.max_s),
-                ..d
-            }
-        })),
-        tx,
-        next: 0,
+        });
+        // The page waits for "done" in every case.
+        done(result.ok().flatten().unwrap_or_else(Instant::now));
     });
     Ok(())
 }
@@ -300,22 +331,15 @@ pub fn dictation_push(state: State<'_, Dictation>, pcm: String) -> Result<(), St
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
         .collect();
-    let mut guard = state.live.lock().unwrap();
-    let live = guard.as_mut().ok_or("Not dictating.")?;
-    for piece in live.segmenter.push(&samples) {
-        let _ = live.tx.send(Job::Piece(live.next, piece));
-        live.next += 1;
-    }
+    let feed = state.feed.lock().unwrap();
+    let tx = feed.as_ref().ok_or("Not dictating.")?;
+    let _ = tx.send(Msg::Audio(samples));
     Ok(())
 }
 
 #[tauri::command]
 pub fn dictation_stop(state: State<'_, Dictation>) -> Result<(), String> {
-    let stopped = Instant::now();
-    let mut live = state.live.lock().unwrap().take().ok_or("Not dictating.")?;
-    if let Some(rest) = live.segmenter.finish() {
-        let _ = live.tx.send(Job::Piece(live.next, rest));
-    }
-    let _ = live.tx.send(Job::End(stopped));
+    let tx = state.feed.lock().unwrap().take().ok_or("Not dictating.")?;
+    let _ = tx.send(Msg::End(Instant::now()));
     Ok(())
 }
