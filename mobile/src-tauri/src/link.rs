@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sokki_link::iroh::{Endpoint, EndpointId};
 use sokki_link::{Request, Ticket};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use tokio::sync::OnceCell;
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ pub struct Pairing {
 }
 
 fn dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let d = crate::data_dir(app)?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
