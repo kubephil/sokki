@@ -47,6 +47,8 @@ final class SokkiUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         sleep(4)
         app.activate()
+        XCTAssert(stop.waitForExistence(timeout: 10))
+        sleep(1) // the way back is animated
         shot("recording")
         stop.tap()
         XCTAssert(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Connect your Mac for a transcript'"))
@@ -64,6 +66,16 @@ final class SokkiUITests: XCTestCase {
             step.tap()
             let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
             let keyboards = settings.descendants(matching: .any).matching(NSPredicate(format: "label == 'Keyboards'")).firstMatch
+            if !keyboards.waitForExistence(timeout: 5) {
+                // The simulator's Settings gets the link to Sokki's page and
+                // stays on its first page: go there by hand.
+                for name in ["Apps", "Sokki"] {
+                    let row = settings.buttons[name].firstMatch
+                    for _ in 0..<8 where !(row.exists && row.isHittable) { settings.swipeUp() }
+                    XCTAssert(row.exists, "no \(name) in Settings")
+                    row.tap()
+                }
+            }
             XCTAssert(keyboards.waitForExistence(timeout: 20))
             keyboards.tap()
             for name in ["Sokki", "Allow Full Access"] {
@@ -94,6 +106,9 @@ final class SokkiUITests: XCTestCase {
         for _ in 0..<5 where !app.keys["Space"].waitForExistence(timeout: 3) || !mic.exists {
             let next = app.buttons["Next keyboard"].exists ? app.buttons["Next keyboard"] : app.buttons["Emoji"]
             if next.exists { next.tap() }
+            // iOS explains the globe key once, over the keys.
+            let tip = app.buttons["Continue"]
+            if tip.waitForExistence(timeout: 1) { tip.tap() }
         }
         XCTAssert(app.keys["Space"].exists, "the Sokki keyboard didn't come up")
         return field
@@ -122,6 +137,13 @@ final class SokkiUITests: XCTestCase {
         app.keys["Delete"].press(forDuration: 5)
         app.keys["Numbers"].tap()
         shot("numbers")
+        // In a light app; iOS stays with the keyboard used last.
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        settings.searchFields.firstMatch.tap()
+        XCTAssert(settings.keys["Space"].waitForExistence(timeout: 10))
+        sleep(1)
+        shot("keyboard light")
     }
 
     func test4_dictates() throws {

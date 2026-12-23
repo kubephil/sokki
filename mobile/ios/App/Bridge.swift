@@ -113,7 +113,33 @@ final class Bridge: @unchecked Sendable {
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { _ in
             DispatchQueue.global().async { Bridge.shared.emitState() }
+            DispatchQueue.main.async { Bridge.shared.coverTheClock() }
         }
+    }
+
+    /// Scrolled text would run through the clock. Not in the page: with the
+    /// keyboard open iOS moves all of it, fixed parts too.
+    @MainActor private func coverTheClock() {
+        guard let page = Self.root?.view, page.viewWithTag(Self.coverTag) == nil else { return }
+        let cover = UIView()
+        cover.tag = Self.coverTag
+        cover.backgroundColor = UIColor(named: "Launch")
+        cover.isUserInteractionEnabled = false
+        cover.translatesAutoresizingMaskIntoConstraints = false
+        page.addSubview(cover)
+        NSLayoutConstraint.activate([
+            cover.topAnchor.constraint(equalTo: page.topAnchor),
+            cover.leadingAnchor.constraint(equalTo: page.leadingAnchor),
+            cover.trailingAnchor.constraint(equalTo: page.trailingAnchor),
+            cover.bottomAnchor.constraint(equalTo: page.safeAreaLayoutGuide.topAnchor),
+        ])
+    }
+    private static let coverTag = 0x50CC1
+
+    /// Tauri's window. It isn't always the key window (not at the start).
+    @MainActor private static var root: UIViewController? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).compactMap(\.rootViewController).first
     }
 
     /// sokki://pair#sokki1:… (a pairing link: opens the scan page, never pairs
@@ -137,8 +163,7 @@ final class Bridge: @unchecked Sendable {
 
     private func share(_ title: String?, _ text: String) {
         DispatchQueue.main.async {
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-            guard var top = scene?.keyWindow?.rootViewController else { return }
+            guard var top = Self.root else { return }
             while let next = top.presentedViewController { top = next }
             let sheet = UIActivityViewController(activityItems: [ShareText(text, title)], applicationActivities: nil)
             sheet.popoverPresentationController?.sourceView = top.view

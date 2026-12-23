@@ -25,6 +25,10 @@ if [[ -n "${SOKKI_MODEL:-}" ]]; then
   [[ -d "$SHARED/models/parakeet-ultra-coreml" ]] || cp -R "$SOKKI_MODEL" "$SHARED/models/parakeet-ultra-coreml"
 fi
 [[ -d "$SHARED/models/parakeet-ultra-coreml" ]] || SKIP=(-skip-testing:SokkiUITests/SokkiUITests/test4_dictates)
+# Words whose fix an earlier run undid stay as typed; test3 needs them fixed.
+for p in "${SHARED%/Shared/*}"/Data/PluginKitPlugin/*/Library/Preferences/"$ID.keyboard.plist"; do
+  [[ -f "$p" ]] && xcrun simctl spawn "$SIM" defaults delete "${p%.plist}" kept_words 2>/dev/null || true
+done
 # Text without anyone's voice or name in it.
 say -v Samantha -o "$SHARED/sokki_test.wav" --file-format=WAVE --data-format=LEI16@16000 \
   "Hello, the meeting starts at ten tomorrow. Please bring the numbers."

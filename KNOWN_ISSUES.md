@@ -532,6 +532,9 @@ Since 2026-12-17 (docs/research/call-chat-post-2026-12.md, routes table):
 | I3 | `mobile/` is GPL-3.0. Apple's App Store terms are widely held to conflict with it, so publishing there needs the copyright holders' permission (Robin's; no HeliBoard code is in the iPhone app, but the autocorrect is ported from the Android keyboard) | ask before any App Store release; building it yourself is fine |
 | I4 | `mio` and `libc` are held back in `mobile/src-tauri/Cargo.lock` and `mobile/ios/keyboard-core/Cargo.lock`: newer `libc` lacks iOS definitions that `netdev` and `netwatch` (iroh) use, and the build fails | drop the pins once iroh's dependencies build with current `libc` |
 | I5 | "Note ready" comes when iOS lets the app run in the background, at times hours later, never after the app was swiped away | push from the Mac, as P2 |
+| I6 | Two microphones on screen: Sokki's at the top right and Apple's own at the bottom right. Declaring `hasDictationKey` didn't remove Apple's (iOS 26.5 simulator) | none found yet |
+| I7 | "Turn on the Sokki keyboard" should open Sokki's own page in Settings; the simulator (iOS 26.5) stays on the first page | check on a device; if it's the same there, say the way in the app |
+| I8 | With Developer Mode off on the Mac, Xcode's test runner started paused and hung, and `scripts/test.sh` with it (Developer Mode is the likely cause, not proven) | turn on Developer Mode and try again |
 
 ## Keyboard (Android)
 
