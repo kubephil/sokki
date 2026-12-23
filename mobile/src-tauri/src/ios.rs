@@ -8,7 +8,7 @@
 //!
 //! Swift registers its functions before Tauri starts (`main.swift`).
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -60,7 +60,9 @@ pub async fn ios_call(name: String, args: Option<Value>) -> Result<Value, String
 pub fn init_script() -> String {
     let state = call("state", &Value::Null).to_string();
     // JSON is JavaScript, except for these two characters in old engines.
-    let state = state.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+    let state = state
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     format!("window.__sokkiIos = {state};")
 }
 
@@ -78,7 +80,9 @@ pub unsafe extern "C" fn sokki_ios_register(data_dir: *const c_char, engine: Eng
     speech::register(engine);
     let _ = CALL.set(call);
     if !data_dir.is_null() {
-        let dir = unsafe { CStr::from_ptr(data_dir) }.to_string_lossy().into_owned();
+        let dir = unsafe { CStr::from_ptr(data_dir) }
+            .to_string_lossy()
+            .into_owned();
         let _ = DATA_DIR.set(PathBuf::from(dir));
     }
 }
@@ -117,7 +121,9 @@ pub unsafe extern "C" fn sokki_ios_dictation_push(pcm: *const i16, count: usize)
 /// `ids` is a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sokki_ios_note_status(ids: *const c_char) -> *mut c_char {
-    let ids = unsafe { CStr::from_ptr(ids) }.to_string_lossy().into_owned();
+    let ids = unsafe { CStr::from_ptr(ids) }
+        .to_string_lossy()
+        .into_owned();
     let answer = data_dir()
         .ok()
         .and_then(|dir| crate::note_check::check(&dir, &ids, std::time::Duration::from_secs(25)));

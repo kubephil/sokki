@@ -118,9 +118,10 @@ export async function leftRecordings(
   keep: (audio: Blob, startedAt: Date, seconds: number) => Promise<unknown>,
 ) {
   if (!isIos()) return;
-  const left = await call<{ id: string; startedAt: number; seconds: number }[]>(
-    "recordLeft",
-  );
+  const left =
+    await call<{ id: string; startedAt: number; seconds: number }[]>(
+      "recordLeft",
+    );
   for (const r of left) {
     const parts: Uint8Array<ArrayBuffer>[] = [];
     for (let at = 0, end = false; !end; ) {
@@ -133,7 +134,11 @@ export async function leftRecordings(
       at += data.length;
       end = p.end;
     }
-    await keep(new Blob(parts, { type: MIME }), new Date(r.startedAt), r.seconds);
+    await keep(
+      new Blob(parts, { type: MIME }),
+      new Date(r.startedAt),
+      r.seconds,
+    );
     tell("recordSaved", { id: r.id });
   }
 }

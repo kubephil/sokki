@@ -171,8 +171,9 @@ export function DictateView() {
     return (
       <section className="dictate">
         <p className="muted">
-          Dictation on the phone needs the speech model once ({isIos() ? "630 MB" : "740 MB"}). It then
-          works without the Mac and without internet.
+          Dictation on the phone needs the speech model once (
+          {isIos() ? "630 MB" : "740 MB"}). It then works without the Mac and
+          without internet.
         </p>
         <button
           className="primary"

@@ -523,6 +523,16 @@ Since 2026-12-17 (docs/research/call-chat-post-2026-12.md, routes table):
 | P5 | A freshly paired phone's first link requests sometimes get no answer for a minute or more although the Mac answered (emulator, 26 Nov 2026; root cause in the link layer not found). Live pieces then start ~20 s late and catch up | the 12 s limit per live request and the retries cover it (`mobile/src-tauri/src/link.rs`); look into iroh if it shows on real phones |
 | P6 | When the Mac restarts during a phone live meeting, the part it had received stays behind in its meeting folder (no meeting in the list; the phone sends the whole recording after the stop) | delete orphaned `*-phone` folders without a record at start, once it happens for real |
 
+## iPhone app and keyboard (2026-12-23, `mobile/ios/README.md`)
+
+| # | Problem | Fix idea |
+|---|---|---|
+| I1 | Not tried on a real iPhone yet, only on the simulator: the keyboard's microphone, its memory with the speech model loaded, speed on the Neural Engine, scanning the pairing code, recording while locked | run each once on a device |
+| I2 | The keyboard records through a web view (`WebMic.swift`). Apple documents it neither as allowed nor as forbidden: App Review may refuse it, an iOS update may end it | the way through the app (`docs/research/ios-app-2026-12.md`) |
+| I3 | `mobile/` is GPL-3.0. Apple's App Store terms are widely held to conflict with it, so publishing there needs the copyright holders' permission (Robin's; no HeliBoard code is in the iPhone app, but the autocorrect is ported from the Android keyboard) | ask before any App Store release; building it yourself is fine |
+| I4 | `mio` and `libc` are held back in `mobile/src-tauri/Cargo.lock` and `mobile/ios/keyboard-core/Cargo.lock`: newer `libc` lacks iOS definitions that `netdev` and `netwatch` (iroh) use, and the build fails | drop the pins once iroh's dependencies build with current `libc` |
+| I5 | "Note ready" comes when iOS lets the app run in the background, at times hours later, never after the app was swiped away | push from the Mac, as P2 |
+
 ## Keyboard (Android)
 
 Measured on Robin's writing (47k words, `mobile/keyboard/tools/robin_eval.py`, 2026-11-23).

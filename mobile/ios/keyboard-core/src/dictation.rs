@@ -28,7 +28,10 @@ pub fn engine_at(path: &Path) -> Result<Arc<Engine>, String> {
         return Ok(e.clone());
     }
     if !path.exists() {
-        return Err("Your Mac isn't reachable. To dictate without it, download the speech model in Sokki.".into());
+        return Err(
+            "Your Mac isn't reachable. To dictate without it, download the speech model in Sokki."
+                .into(),
+        );
     }
     let e = Arc::new(Engine(Model::load_with(path, &ModelOptions::default())?));
     *slot = Some(e.clone());

@@ -270,9 +270,11 @@ mod tests {
             mac: sokki_link::new_secret().public().to_string(),
             name: "Studio Mac".into(),
         };
-        assert!(check_replace(Some(&other), &t, false)
-            .unwrap_err()
-            .contains("Studio Mac"));
+        assert!(
+            check_replace(Some(&other), &t, false)
+                .unwrap_err()
+                .contains("Studio Mac")
+        );
         assert!(check_replace(Some(&other), &t, true).is_ok());
         // Not paired yet, or the same Mac again: nothing to replace.
         assert!(check_replace(None, &t, false).is_ok());

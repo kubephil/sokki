@@ -4,6 +4,8 @@ Record a meeting on the phone; Sokki on the Mac turns it into a note
 (speakers, summary, tasks, transcript) and sends it back. Dictate on the
 phone itself (Dictate tab, offline).
 
+The same app for the iPhone: [ios/README.md](ios/README.md).
+
 **Link to the Mac** (`crates/sokki-link`, iroh): direct and end-to-end
 encrypted, from any network. The phone dials the Mac by its public key;
 iroh finds it through n0's DNS, connects directly (hole punching) or

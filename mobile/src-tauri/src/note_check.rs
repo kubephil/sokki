@@ -11,9 +11,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use sokki_link::iroh::EndpointId;
+use serde_json::{Value, json};
 use sokki_link::Request;
+use sokki_link::iroh::EndpointId;
 
 /// This phone's key and the paired Mac (`link.rs`).
 fn pairing(dir: &Path) -> Result<(sokki_link::iroh::SecretKey, EndpointId), String> {
@@ -56,7 +56,10 @@ async fn statuses(dir: &Path, ids: Vec<String>) -> Vec<Value> {
 /// The answers for `ids` (a JSON list) as JSON, after at most `limit`.
 pub fn check(dir: &Path, ids: &str, limit: Duration) -> Option<String> {
     let ids: Vec<String> = serde_json::from_str(ids).unwrap_or_default();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
     let all = ids.clone();
     let out = rt.block_on(async {
         tokio::time::timeout(limit, statuses(dir, ids))
@@ -68,9 +71,9 @@ pub fn check(dir: &Path, ids: &str, limit: Duration) -> Option<String> {
 
 #[cfg(target_os = "android")]
 mod android {
+    use jni::JNIEnv;
     use jni::objects::{JClass, JString};
     use jni::sys::jstring;
-    use jni::JNIEnv;
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_verbatim_mobile_NoteCheck_nativeStatus(
@@ -79,7 +82,10 @@ mod android {
         data_dir: JString,
         ids: JString,
     ) -> jstring {
-        let dir: String = env.get_string(&data_dir).map(String::from).unwrap_or_default();
+        let dir: String = env
+            .get_string(&data_dir)
+            .map(String::from)
+            .unwrap_or_default();
         let ids: String = env.get_string(&ids).map(String::from).unwrap_or_default();
         super::check(dir.as_ref(), &ids, std::time::Duration::from_secs(30))
             .and_then(|s| env.new_string(s).ok())

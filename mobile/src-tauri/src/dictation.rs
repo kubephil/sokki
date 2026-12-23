@@ -7,7 +7,7 @@
 //! "dictation-done" {after_stop_ms}, "dictation-download" {done, total}.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
