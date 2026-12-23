@@ -527,7 +527,7 @@ Since 2026-12-17 (docs/research/call-chat-post-2026-12.md, routes table):
 
 | # | Problem | Fix idea |
 |---|---|---|
-| I1 | Not tried on a real iPhone yet, only on the simulator: the keyboard's microphone, its memory with the speech model loaded, speed on the Neural Engine, scanning the pairing code, recording while locked | run each once on a device |
+| I1 | Tried on one iPhone 14 (iOS 26.6): the keyboard dictates with its own microphone, 75 MB of memory with the model apparently loaded. Not tried there yet: speed on the Neural Engine measured, scanning the pairing code, dictating through the Mac, recording while locked | run each once on a device |
 | I2 | The keyboard records through a web view (`WebMic.swift`). Apple documents it neither as allowed nor as forbidden: App Review may refuse it, an iOS update may end it | the way through the app (`docs/research/ios-app-2026-12.md`) |
 | I3 | `mobile/` is GPL-3.0. Apple's App Store terms are widely held to conflict with it, so publishing there needs the copyright holders' permission (Robin's; no HeliBoard code is in the iPhone app, but the autocorrect is ported from the Android keyboard) | ask before any App Store release; building it yourself is fine |
 | I4 | `mio` and `libc` are held back in `mobile/src-tauri/Cargo.lock` and `mobile/ios/keyboard-core/Cargo.lock`: newer `libc` lacks iOS definitions that `netdev` and `netwatch` (iroh) use, and the build fails | drop the pins once iroh's dependencies build with current `libc` |
@@ -535,6 +535,7 @@ Since 2026-12-17 (docs/research/call-chat-post-2026-12.md, routes table):
 | I6 | Two microphones on screen: Sokki's at the top right and Apple's own at the bottom right. Declaring `hasDictationKey` didn't remove Apple's (iOS 26.5 simulator) | none found yet |
 | I7 | "Turn on the Sokki keyboard" should open Sokki's own page in Settings; the simulator (iOS 26.5) stays on the first page | check on a device; if it's the same there, say the way in the app |
 | I8 | With Developer Mode off on the Mac, Xcode's test runner started paused and hung, and `scripts/test.sh` with it (Developer Mode is the likely cause, not proven) | turn on Developer Mode and try again |
+| I9 | **Fixed 2026-12-24:** in a dictation with a pause the text before it vanished: `setMarkedText` + `unmarkText` at the end of a piece, then the next words at once, and iOS put those in its place. Pieces now go in with `insertText` (UI tests 4 and 5 dictate across pauses) | – |
 
 ## Keyboard (Android)
 

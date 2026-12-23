@@ -146,18 +146,53 @@ final class SokkiUITests: XCTestCase {
         shot("keyboard light")
     }
 
-    func test4_dictates() throws {
-        let field = openKeyboard()
+    func test4_dictates() {
+        dictate(into: openKeyboard(), shots: "dictat")
+    }
+
+    /// A native text field: the app's page is a web view.
+    func test5_dictatesInAnotherApp() {
+        _ = openKeyboard() // iOS stays with the keyboard used last
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        let field = settings.searchFields.firstMatch
+        field.tap()
+        dictate(into: field, in: settings, shots: "search dictat")
+    }
+
+    /// Plays `sokki_test.wav` (scripts/test.sh): five sentences with a pause
+    /// between them, each with a word of its own. A word stays once the
+    /// next one has begun.
+    private func dictate(into field: XCUIElement, in app: XCUIApplication? = nil, shots: String) {
+        let app = app ?? self.app
+        let words = ["meeting", "garden", "kitchen", "holidays", "garage"]
         let mic = app.buttons["sokki mic"]
+        XCTAssert(mic.waitForExistence(timeout: 10))
         mic.tap()
         XCTAssert(app.buttons["Stop dictating"].waitForExistence(timeout: 5))
         sleep(2)
-        shot("dictating")
+        shot(shots + "ing")
         // The model may load for the first time, on the simulator's CPU.
-        let done = NSPredicate { _, _ in mic.isEnabled && mic.label == "Dictate" }
-        wait(for: [expectation(for: done, evaluatedWith: nil)], timeout: 180)
-        shot("dictated")
+        let end = Date(timeIntervalSinceNow: 180)
+        while !(mic.isEnabled && mic.label == "Dictate"), Date() < end {
+            check(field, words)
+            usleep(300_000)
+        }
+        shot(shots + "ed")
+        let text = check(field, words)
+        for word in words {
+            XCTAssertEqual(text.components(separatedBy: word).count, 2, "\(word) once in: \(text)")
+        }
+    }
+
+    /// No gap before the last of `words` that is there, and all in order.
+    @discardableResult
+    private func check(_ field: XCUIElement, _ words: [String]) -> String {
         let text = (field.value as? String ?? "").lowercased()
-        XCTAssert(text.contains("meeting"), "heard: \(text)")
+        let at = words.map { text.range(of: $0)?.lowerBound }
+        let begun = at.prefix((at.lastIndex { $0 != nil } ?? -1) + 1)
+        XCTAssert(!begun.contains { $0 == nil }, "lost words: \(text)")
+        XCTAssertEqual(begun.compactMap { $0 }, begun.compactMap { $0 }.sorted(), "wrong order: \(text)")
+        return text
     }
 }

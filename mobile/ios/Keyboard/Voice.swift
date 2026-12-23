@@ -33,6 +33,7 @@ final class Voice {
     // This dictation's text (SokkiVoice.kt has the same names).
     private var typedAny = false
     private var composing = false
+    private var marked = ""
     private var lead: String?
     /// Characters typed for good.
     private var typed = 0
@@ -180,8 +181,7 @@ final class Voice {
         poll?.invalidate()
         poll = nil
         // An error midway: the words so far stay.
-        if composing { field?()?.unmarkText() }
-        composing = false
+        if composing, let f = field?() { commit(marked, f) }
         if error == nil, typedAny {
             Shared.settings?.set((Shared.settings?.integer(forKey: Shared.Key.dictations) ?? 0) + 1, forKey: Shared.Key.dictations)
         }
@@ -214,17 +214,15 @@ final class Voice {
     private func mark(_ text: String, _ f: UITextDocumentProxy) {
         f.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0))
         composing = !text.isEmpty
+        marked = text
     }
 
     private func commit(_ text: String, _ f: UITextDocumentProxy) {
-        if composing {
-            // Replaces the underlined words, then makes them normal text.
-            mark(text, f)
-            f.unmarkText()
-            composing = false
-        } else {
-            f.insertText(text)
-        }
+        // Replaces the underlined words, if any. Not setMarkedText and
+        // unmarkText: the next words follow at once, and iOS then put them
+        // in the place of these.
+        f.insertText(text)
+        composing = false
     }
 
     /// Through the Mac: all of it may still change, so all of it underlined.
