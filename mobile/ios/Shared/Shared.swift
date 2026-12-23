@@ -16,7 +16,7 @@ enum Shared {
     static let settings = UserDefaults(suiteName: group)
 
     /// Where `dictation.rs` keeps the speech model (`MODEL_FILE`).
-    static var model: URL? { folder?.appendingPathComponent("models/parakeet-ultra-coreml") }
+    static var model: URL? { folder?.appendingPathComponent("models/parakeet-ultra") }
     static var hasModel: Bool { model.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
     static var isPaired: Bool {
         folder.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("pairing.json").path) } ?? false

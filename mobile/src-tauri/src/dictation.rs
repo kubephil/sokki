@@ -21,11 +21,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 /// words different from the references against Parakeet's 10–12 %; Robin:
 /// "I'd rather have high quality than a bit faster latency."
 ///
-/// On iOS the same model as Core ML files, a folder (`speech.rs`).
+/// On iOS the same model as Core ML files, a folder (`speech.rs`) with the
+/// name FluidAudio gives it: under another one it finds nothing and fetches
+/// the model again.
 #[cfg(not(target_os = "ios"))]
 pub const MODEL_FILE: &str = "parakeet-ultra-Q8_0.gguf";
 #[cfg(target_os = "ios")]
-pub const MODEL_FILE: &str = "parakeet-ultra-coreml";
+pub const MODEL_FILE: &str = "parakeet-ultra";
 #[cfg(not(target_os = "ios"))]
 const MODEL_URL: &str = "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf";
 /// The model before (Nemotron Streaming): deleted once Parakeet is in, and

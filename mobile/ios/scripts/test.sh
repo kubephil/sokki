@@ -3,7 +3,7 @@
 # build/shots. No microphone and no Mac link needed:
 #   scripts/test.sh [xcodebuild's -only-testing:… flags]
 # SOKKI_SIM: the simulator's name (default "iPhone 17 Pro").
-# SOKKI_MODEL: a downloaded parakeet-ultra-coreml folder, so the dictation
+# SOKKI_MODEL: a downloaded parakeet-ultra folder, so the dictation
 # test doesn't fetch 630 MB again; without one it is skipped.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,9 +22,9 @@ SHARED="$(xcrun simctl get_app_container "$SIM" "$ID" "group.$ID")"
 SKIP=()
 if [[ -n "${SOKKI_MODEL:-}" ]]; then
   mkdir -p "$SHARED/models"
-  [[ -d "$SHARED/models/parakeet-ultra-coreml" ]] || cp -R "$SOKKI_MODEL" "$SHARED/models/parakeet-ultra-coreml"
+  [[ -d "$SHARED/models/parakeet-ultra" ]] || cp -R "$SOKKI_MODEL" "$SHARED/models/parakeet-ultra"
 fi
-[[ -d "$SHARED/models/parakeet-ultra-coreml" ]] || SKIP=(-skip-testing:SokkiUITests/SokkiUITests/test4_dictates)
+[[ -d "$SHARED/models/parakeet-ultra" ]] || SKIP=(-skip-testing:SokkiUITests/SokkiUITests/test4_dictates)
 # Words whose fix an earlier run undid stay as typed; test3 needs them fixed.
 for p in "${SHARED%/Shared/*}"/Data/PluginKitPlugin/*/Library/Preferences/"$ID.keyboard.plist"; do
   [[ -f "$p" ]] && xcrun simctl spawn "$SIM" defaults delete "${p%.plist}" kept_words 2>/dev/null || true

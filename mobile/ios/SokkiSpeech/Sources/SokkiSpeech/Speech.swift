@@ -17,6 +17,9 @@ public enum Speech {
 
         func load(_ folder: URL) async throws {
             if manager != nil { return }
+            // Else FluidAudio deletes a model that doesn't load and fetches all
+            // of it again, unasked, maybe over mobile data.
+            ModelHub.offlineMode = true
             #if targetEnvironment(simulator)
             let units: [MLComputeUnits] = [.cpuOnly]
             #else
@@ -96,8 +99,13 @@ public enum Speech {
                 let waiting = folder.deletingLastPathComponent().appendingPathComponent("download")
                 try files.createDirectory(at: waiting, withIntermediateDirectories: true)
                 let part = waiting.appendingPathComponent(folder.lastPathComponent)
-                _ = try await AsrModels.download(to: part, version: version) { p in
-                    progress(UInt64(p.fractionCompleted * 1000), 1000)
+                // Not AsrModels.download: it also compiles the model, for this
+                // folder only, and leaves 1.2 GB behind. Half of FluidAudio's
+                // progress is for that step.
+                ModelHub.offlineMode = false
+                defer { ModelHub.offlineMode = true }
+                try await ModelHub.download(.parakeetUltra, to: waiting) { p in
+                    progress(UInt64(min(1, p.fractionCompleted * 2) * 1000), 1000)
                 }
                 try files.moveItem(at: part, to: folder)
                 try? files.removeItem(at: waiting)

@@ -53,6 +53,7 @@ final class StripView: UIView {
                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)), for: .normal)
         mic.tintColor = listening ? Theme.red : theme.text
         mic.isEnabled = state != .processing
+        mic.accessibilityIdentifier = "sokki mic" // the app's page and iOS have a "Dictate" too
         mic.accessibilityLabel = listening ? "Stop dictating" : "Dictate"
         dots.state = state
         if state != .idle { clear() }

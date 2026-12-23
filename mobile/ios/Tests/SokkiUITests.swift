@@ -102,7 +102,7 @@ final class SokkiUITests: XCTestCase {
         let field = app.textViews.firstMatch
         XCTAssert(field.waitForExistence(timeout: 10))
         field.tap()
-        let mic = app.buttons["Dictate"].firstMatch
+        let mic = app.buttons["sokki mic"]
         for _ in 0..<5 where !app.keys["Space"].waitForExistence(timeout: 3) || !mic.exists {
             let next = app.buttons["Next keyboard"].exists ? app.buttons["Next keyboard"] : app.buttons["Emoji"]
             if next.exists { next.tap() }
@@ -148,12 +148,13 @@ final class SokkiUITests: XCTestCase {
 
     func test4_dictates() throws {
         let field = openKeyboard()
-        app.buttons["Dictate"].firstMatch.tap()
+        let mic = app.buttons["sokki mic"]
+        mic.tap()
         XCTAssert(app.buttons["Stop dictating"].waitForExistence(timeout: 5))
         sleep(2)
         shot("dictating")
         // The model may load for the first time, on the simulator's CPU.
-        let done = NSPredicate { _, _ in self.app.buttons["Dictate"].firstMatch.isEnabled && !self.app.buttons["Stop dictating"].exists }
+        let done = NSPredicate { _, _ in mic.isEnabled && mic.label == "Dictate" }
         wait(for: [expectation(for: done, evaluatedWith: nil)], timeout: 180)
         shot("dictated")
         let text = (field.value as? String ?? "").lowercased()
