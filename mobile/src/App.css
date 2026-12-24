@@ -143,3 +143,7 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: 
   border-radius: 12px;
 }
 .grow { flex: 1; }
+.kb-try {
+  width: 100%; font: inherit; color: inherit; resize: none;
+  padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+}
