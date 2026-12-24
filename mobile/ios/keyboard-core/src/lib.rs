@@ -117,17 +117,19 @@ pub unsafe extern "C" fn sokki_typing_load(folder: *const c_char, rows: *const c
     }
 }
 
-/// A word just ended: `before` is the text up to the cursor, without the
-/// character that ended it. Returns `<n>\u{1}<text>`: replace the last n
-/// characters (UTF-16 units) with the text; null to leave it.
+/// A word just ended: `before` is the text up to the cursor, as far as iOS
+/// knows it, without the character that ended it; `run` is what was typed
+/// here key by key. Returns `<typed>\u{1}<fixed>`: replace the one at the end
+/// with the other; null to leave it.
 ///
 /// # Safety
 /// C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sokki_typing_fix(
     before: *const c_char,
+    run: *const c_char,
     kept: *const c_char,
 ) -> *mut c_char {
-    let (before, kept) = unsafe { (text(before), text(kept)) };
-    give(typing::fix(&before, &kept).map(|(n, t)| format!("{n}\u{1}{t}")))
+    let (before, run, kept) = unsafe { (text(before), text(run), text(kept)) };
+    give(typing::fix_typed(&before, &run, &kept).map(|(t, f)| format!("{t}\u{1}{f}")))
 }

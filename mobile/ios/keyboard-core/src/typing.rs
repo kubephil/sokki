@@ -23,6 +23,34 @@ pub fn load(folder: &Path, rows: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The text up to the cursor. iOS may tell the keyboard about it late:
+/// after quick taps the last letters may be missing, and some editors give
+/// nothing at all. `run`, what was typed here key by key, fills that in.
+/// `None`: the text doesn't end the way it was typed (the app changed it).
+fn up_to_cursor(before: &str, run: &str) -> Option<String> {
+    if before.is_empty() {
+        return Some(run.to_string());
+    }
+    // `run` whole first, then without its last letters. It may reach further
+    // back than `before`: iOS shows only the last part, and a message app
+    // empties the field. At least one letter has to be there.
+    let ends = run.char_indices().skip(1).map(|(i, _)| i);
+    let ends: Vec<usize> = ends.chain([run.len()]).collect();
+    ends.into_iter()
+        .rev()
+        .find(|&i| i > 0 && (before.ends_with(&run[..i]) || run[..i].ends_with(before)))
+        .map(|i| format!("{before}{}", &run[i..]))
+}
+
+/// The fix for the word that just ended, as (typed, fixed). Only for what was
+/// typed here just now (`run`), never for dictated or pasted words.
+pub fn fix_typed(before: &str, run: &str, kept: &str) -> Option<(String, String)> {
+    let text = up_to_cursor(before, run)?;
+    let (n, fixed) = fix(&text, kept)?;
+    let typed = suffix_from_u16(&text, u16_len(&text) - n);
+    run.ends_with(&typed).then_some((typed, fixed))
+}
+
 /// The fix for the word at the end of `before`: how many UTF-16 units to
 /// replace, and with what. `kept`: words the person put back (undid a fix),
 /// one per line; they stay as typed.
@@ -129,5 +157,25 @@ mod tests {
         // Space after punctuation, and the word after it fixed too.
         assert_eq!(typed("klar.we"), "klar. We");
         assert_eq!(typed("klar,dass"), "klar, dass");
+    }
+
+    #[test]
+    fn fixes_what_ios_has_not_told_yet() {
+        ready();
+        let fix = |before, run| fix_typed(before, run, "");
+        let nicht = Some(("nciht".to_string(), "nicht".to_string()));
+        assert_eq!(fix("das ist nciht", "das ist nciht"), nicht);
+        // The last letters are still on their way.
+        assert_eq!(fix("das ist nci", "das ist nciht"), nicht);
+        assert_eq!(fix("das ist ", "ist nciht"), nicht);
+        // The field was emptied after a message, or iOS shows only its end.
+        assert_eq!(fix("ist nciht", "bis morgen das ist nciht"), nicht);
+        assert_eq!(fix("ist nci", "bis morgen das ist nciht"), nicht);
+        // An editor that says nothing.
+        assert_eq!(fix("", "das ist nciht"), nicht);
+        // Pasted, or changed by the app: left alone.
+        assert_eq!(fix("das ist nciht", ""), None);
+        assert_eq!(fix("das ist nciht", "ht"), None);
+        assert_eq!(fix("etwas anderes!", "nciht"), None);
     }
 }

@@ -23,7 +23,10 @@ public enum Speech {
             #if targetEnvironment(simulator)
             let units: [MLComputeUnits] = [.cpuOnly]
             #else
-            let units: [MLComputeUnits] = [.cpuAndNeuralEngine, .cpuOnly]
+            // On the CPU all 600 MB count as the keyboard's own memory, and iOS
+            // ends it at about 80 MB.
+            let keyboard = Bundle.main.bundleURL.pathExtension == "appex"
+            let units: [MLComputeUnits] = keyboard ? [.cpuAndNeuralEngine] : [.cpuAndNeuralEngine, .cpuOnly]
             #endif
             var failure: Error?
             for unit in units {

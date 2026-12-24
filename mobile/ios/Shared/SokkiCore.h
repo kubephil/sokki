@@ -25,7 +25,7 @@ void sokki_voice_push(const int16_t *pcm, size_t count);
 void sokki_voice_stop(void);
 char *sokki_voice_poll(void);
 bool sokki_typing_load(const char *folder, const char *rows);
-char *sokki_typing_fix(const char *before, const char *kept);
+char *sokki_typing_fix(const char *before, const char *run, const char *kept);
 #else
 typedef char *(*SokkiCall)(const char *name, const char *args);
 

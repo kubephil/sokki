@@ -17,9 +17,9 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
     // Autocorrect
     private static let typos = DispatchQueue(label: "org.sokki.typos", qos: .userInitiated)
     private static var typosReady = false
-    /// Characters typed here one after another: only such words are fixed,
-    /// never dictated or pasted ones.
-    private var run = 0
+    /// What was typed here key by key: only such words are fixed, never
+    /// dictated or pasted ones.
+    private var run = ""
     /// The fix just made, for one tap on delete.
     private var undo: (typed: String, fixed: String, end: String)?
     /// After a dictation the next word gets a space.
@@ -57,7 +57,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         page = .letters
-        run = 0
+        run = ""
         undo = nil
         spaceBefore = false
         update()
@@ -72,7 +72,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
         voice.onError = { [weak self] in self?.strip.say($0) }
         voice.onTyped = { [weak self] in
             self?.spaceBefore = true
-            self?.run = 0
+            self?.run = ""
             self?.updateShift()
         }
         strip.show(voice.state)
@@ -156,7 +156,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
             return strip.offer("Download the speech model in Sokki first", in: self)
         }
         if Voice.shared.state == .idle {
-            run = 0
+            run = ""
             undo = nil
         }
         Voice.shared.toggle(in: view)
@@ -198,7 +198,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
     private func insert(_ s: String) {
         undo = nil
         textDocumentProxy.insertText(s)
-        run += s.count
+        typed(s)
         if keys.shift == .on {
             shiftByHand = false
             keys.shift = .off
@@ -214,10 +214,11 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
             for _ in 0..<fix.typed.count { textDocumentProxy.deleteBackward() }
             textDocumentProxy.insertText(fix.fixed + s)
             undo = (fix.typed, fix.fixed, s)
+            run = run.dropLast(fix.typed.count) + fix.fixed
         } else {
             textDocumentProxy.insertText(s)
         }
-        run = s == "\n" ? 0 : run + s.count
+        if s == "\n" { run = "" } else { typed(s) }
         if s == " ", page != .letters {
             page = .letters
             update()
@@ -226,21 +227,19 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
         updateShift()
     }
 
+    /// Enough for a word and the ones before it.
+    private func typed(_ s: String) { run = String((run + s).suffix(200)) }
+
     private func correction() -> (typed: String, fixed: String)? {
-        guard Self.typosReady, run > 1, textDocumentProxy.autocorrectionType != .no,
+        guard Self.typosReady, run.count > 1, textDocumentProxy.autocorrectionType != .no,
               textDocumentProxy.isSecureTextEntry != true,
               ![.emailAddress, .URL, .webSearch].contains(textDocumentProxy.keyboardType ?? .default),
-              let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty,
-              let p = sokki_typing_fix(before, kept.joined(separator: "\n")) else { return nil }
+              let p = sokki_typing_fix(textDocumentProxy.documentContextBeforeInput ?? "", run,
+                                       kept.joined(separator: "\n")) else { return nil }
         defer { sokki_free(p) }
         let parts = String(cString: p).split(separator: "\u{1}", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2, let n = Int(parts[0]) else { return nil }
-        let text = before as NSString
-        guard n <= text.length else { return nil }
-        let typed = text.substring(from: text.length - n)
-        // All of it typed here just now.
-        guard run >= typed.count else { return nil }
-        return (typed, String(parts[1]))
+        guard parts.count == 2 else { return nil }
+        return (String(parts[0]), String(parts[1]))
     }
 
     private func delete() {
@@ -250,10 +249,11 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
             undo = nil
             for _ in 0..<(u.fixed.count + u.end.count) { textDocumentProxy.deleteBackward() }
             textDocumentProxy.insertText(u.typed + u.end)
+            run = run.dropLast(u.fixed.count + u.end.count) + u.typed + u.end
             keep(u.typed)
         } else {
             textDocumentProxy.deleteBackward()
-            run = max(0, run - 1)
+            run = String(run.dropLast())
         }
         shiftByHand = false
         updateShift()
@@ -268,7 +268,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
             n = max(1, spaces + before.dropLast(spaces).reversed().prefix { !$0.isWhitespace }.count)
         }
         for _ in 0..<n { textDocumentProxy.deleteBackward() }
-        run = max(0, run - n)
+        run = String(run.dropLast(n))
         updateShift()
     }
 
@@ -278,7 +278,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
     }
 
     func moveCursor(_ by: Int) {
-        run = 0
+        run = ""
         undo = nil
         textDocumentProxy.adjustTextPosition(byCharacterOffset: by)
     }
@@ -322,6 +322,7 @@ final class KeyboardViewController: UIInputViewController, KeysDelegate {
         let rows = Layout.letters.joined(separator: " ")
         Self.typos.async {
             let ok = sokki_typing_load(folder.path, rows)
+            if !ok { Shared.log.error("typo fixer: no word tables") }
             DispatchQueue.main.async { Self.typosReady = ok }
         }
     }
